@@ -2,7 +2,9 @@
 // chrome.storage.session so it survives service-worker restarts (and the popup can render it).
 
 import {
+  DEFAULT_IDLE_OFF_MINUTES,
   DEFAULT_PORT,
+  IDLE_OFF_CHOICES,
   type LogEntry,
   type Pairing,
   type Settings,
@@ -25,7 +27,13 @@ const initial = (): State => ({
 });
 
 export let state: State = initial();
-export let settings: Settings = { secret: '', port: DEFAULT_PORT, enabled: false };
+export let settings: Settings = {
+  secret: '',
+  port: DEFAULT_PORT,
+  enabled: false,
+  idleOffMinutes: DEFAULT_IDLE_OFF_MINUTES,
+  browserId: '',
+};
 
 let saveQueued = false;
 
@@ -41,6 +49,20 @@ export function save(): void {
     saveQueued = false;
     void chrome.storage.session.set({ state });
   });
+}
+
+function randomBrowserId(): string {
+  return [...crypto.getRandomValues(new Uint8Array(2))]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/** Keep only what the current version understands (state saved by older versions may differ). */
+function sanitizeConn(conn: State['conn']): State['conn'] {
+  const c = { ...initial().conn, ...conn };
+  if (c.offReason !== 'idle') delete c.offReason;
+  if (typeof c.lastUse !== 'number') delete c.lastUse;
+  return c;
 }
 
 function randomSecret(): string {
@@ -120,7 +142,8 @@ async function restoreHandoff(): Promise<boolean> {
       ...handoff.state,
       approvals: [],
       childSessions: {},
-      conn: initial().conn,
+      // The switch stays as it was, so does the idle clock (a reload is not bvl use).
+      conn: { ...initial().conn, lastUse: sanitizeConn(handoff.state.conn).lastUse },
     };
     handoffGraceUntil = Date.now() + 5000;
     return true;
@@ -133,6 +156,7 @@ export async function loadState(): Promise<void> {
   // Approvals are never restored: their waiters lived in the previous service worker, so
   // nothing could answer them (the CLI request that asked has already failed).
   state = { ...initial(), ...stored.state, approvals: [] };
+  state.conn = sanitizeConn(state.conn);
   const handedOff = await restoreHandoff();
   // No session state and no handoff: the browser (or the extension) has just started. The switch
   // always starts off then; a service-worker restart or a self-update keeps it as it was.
@@ -142,12 +166,23 @@ export async function loadState(): Promise<void> {
     'port',
     'enabled',
     'paired',
+    'idleOffMinutes',
+    'browserId',
   ]);
   settings = {
     secret: local.secret ?? '',
     port: local.port ?? DEFAULT_PORT,
     enabled: !fresh && local.enabled === true,
+    idleOffMinutes:
+      IDLE_OFF_CHOICES.find((m) => m === local.idleOffMinutes) ?? DEFAULT_IDLE_OFF_MINUTES,
+    browserId:
+      local.browserId && /^[0-9a-f]{4}$/.test(local.browserId)
+        ? local.browserId
+        : randomBrowserId(),
   };
+  if (settings.browserId !== local.browserId) {
+    await chrome.storage.local.set({ browserId: settings.browserId });
+  }
   if (fresh && local.enabled !== false) await chrome.storage.local.set({ enabled: false });
   if (!settings.secret) {
     settings.secret = randomSecret();
@@ -160,7 +195,10 @@ export async function loadState(): Promise<void> {
 export async function updateSettings(patch: Partial<Settings>): Promise<void> {
   if (state.conn.managed) {
     // Secret and port belong to pairing.json.
-    patch = { enabled: patch.enabled ?? settings.enabled };
+    patch = {
+      enabled: patch.enabled ?? settings.enabled,
+      idleOffMinutes: patch.idleOffMinutes ?? settings.idleOffMinutes,
+    };
   }
   settings = { ...settings, ...patch };
   await chrome.storage.local.set(patch);

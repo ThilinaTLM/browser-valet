@@ -20,8 +20,8 @@ bvl status          # "extension: <browser> ..." means ready
 ```
 
 If it says `not connected`, the extension is most likely **switched off**. For safety it is off by
-default, and it switches itself off when bvl stops, after bvl has been idle for a while (10 minutes
-by default) and when the browser restarts. Tell the user: "Please click the Browser Valet icon in
+default, and it switches itself off after a while without bvl use (10 minutes by default, set by
+the user in the popup) and when the browser restarts. Stopping or restarting bvl does not switch it off. Tell the user: "Please click the Browser Valet icon in
 your browser and switch it on." Then retry once; don't retry in a loop. Commands fail with
 `code: not_connected` and the same hint while it is off. Switching off also ends control of every
 tab, so after the user switches it on, earlier tab approvals are gone (agent tabs too).
@@ -31,6 +31,12 @@ says the extension's background worker stopped responding, the browser terminate
 (this happens after a tab you control is closed). It restarts by itself, usually within about 30 s, and the
 command then runs; just wait. The wait comes on top of `--timeout` (up to about 65 s in the worst case). If it
 still fails with `stopped responding`, ask the user to open the Browser Valet popup, then retry.
+
+**Several browsers.** If more than one browser is switched on, commands go to the current one (the first
+that connected) and the first command prints `note: 2 browsers connected, using …`. `bvl browser list` shows
+them (`a3f9  Google Chrome 131  v0.9.0  (current)`); `bvl browser switch <id|name>` changes the current one
+for every agent; `--browser <id|name>` or `BVL_BROWSER` picks one for a single command or agent. Each
+browser has its own tabs, `tN` ids, refs and approvals. Only switch browsers when the user asks for one.
 
 If it says `Not paired`, or the user never installed the extension, ask them to run `bvl setup`
 (one-time: it installs the extension into a folder they load via chrome://extensions → Developer

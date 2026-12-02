@@ -80,7 +80,13 @@ describe('loadState', () => {
   it('prefers a stored secret and port', async () => {
     mock.local.data = { secret: 'abc', port: 5000, enabled: false, paired: true };
     await s.loadState();
-    expect(s.settings).toEqual({ secret: 'abc', port: 5000, enabled: false });
+    expect(s.settings).toEqual({
+      secret: 'abc',
+      port: 5000,
+      enabled: false,
+      idleOffMinutes: 10,
+      browserId: expect.stringMatching(/^[0-9a-f]{4}$/) as string,
+    });
     expect(s.state.conn.paired).toBe(true);
   });
 });

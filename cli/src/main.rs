@@ -1,6 +1,6 @@
 //! bvl: thin CLI + relay proxy for Browser Valet (see ../docs/architecture/protocol.md).
 //!
-//! Env: BVL_PORT (port), BVL_SESSION, BVL_IDLE_TIMEOUT (proxy), BVL_EXT_WAIT_MS, BVL_EXT_WAKE_MS,
+//! Env: BVL_PORT (port), BVL_SESSION, BVL_BROWSER (default for `--browser`), BVL_EXIT_AFTER_MS (proxy), BVL_EXT_WAIT_MS, BVL_EXT_WAKE_MS,
 //! BVL_EXT_PROBE_MS, BVL_EXT_SILENT_MS (proxy; test hooks),
 //! BVL_CONFIG_DIR (replaces `<config_dir>/browser-valet`), BVL_DATA_DIR (replaces the data and state dirs;
 //! defaults to BVL_CONFIG_DIR when only that is set, so tests stay isolated).
@@ -18,6 +18,7 @@ use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
@@ -152,7 +153,7 @@ pub fn connect(c: &Config) -> Result<Ws> {
     }
     drop(ws);
     eprintln!("bvl: restarting the proxy (v{v} -> v{VERSION})");
-    if !shutdown(c, Exit::Restart) {
+    if !shutdown(c) {
         return Ok(connect_raw(c)?.0);
     }
     for _ in 0..20 {
@@ -225,23 +226,10 @@ pub fn ensure_proxy(c: &Config) -> Result<()> {
     bail!("proxy did not start; see {}", log_path().display())
 }
 
-/// Why the proxy is asked to exit. The extension stays switched on only for `Restart`.
-#[derive(Clone, Copy)]
-pub(crate) enum Exit {
-    /// A new proxy follows at once (version change, re-pairing, `doctor --fix`).
-    Restart,
-    /// The user stopped bvl: the extension switches itself off.
-    Stop,
-}
-
 /// Ask a running proxy to exit. Returns false if none was reachable / auth failed.
-pub(crate) fn shutdown(c: &Config, why: Exit) -> bool {
+pub(crate) fn shutdown(c: &Config) -> bool {
     let Ok((mut ws, _)) = connect_raw(c) else { return false };
-    let reason = match why {
-        Exit::Restart => "restart",
-        Exit::Stop => "stop",
-    };
-    let ok = send(&mut ws, json!({"t":"shutdown","reason":reason})).is_ok() && recv(&mut ws).is_ok();
+    let ok = send(&mut ws, json!({"t":"shutdown"})).is_ok() && recv(&mut ws).is_ok();
     std::thread::sleep(Duration::from_millis(200)); // let it release the port
     ok
 }
@@ -328,15 +316,49 @@ fn forward_inner(argv: Vec<String>) -> Result<i32> {
     }
 }
 
+/// The browser picked with `--browser <v>` (removed from argv) or `BVL_BROWSER`; the flag wins.
+static BROWSER: OnceLock<Option<String>> = OnceLock::new();
+
+/// Take `--browser <v>` / `--browser=<v>` out of `args`. `setup` keeps it: there it names the browser to open.
+fn take_browser(args: &mut Vec<String>) -> Option<String> {
+    if args.first().map(String::as_str) == Some("setup") {
+        return None;
+    }
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--browser" {
+            args.remove(i);
+            if i < args.len() {
+                found = Some(args.remove(i));
+            }
+        } else if let Some(v) = args[i].strip_prefix("--browser=") {
+            found = Some(v.to_string());
+            args.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn browser_choice() -> Option<String> {
+    BROWSER.get().cloned().flatten().filter(|b| !b.is_empty())
+}
+
 fn make_req(argv: &[String]) -> Result<Value> {
-    Ok(json!({
+    let mut req = json!({
         "argv": argv,
         "cwd": std::env::current_dir()?.to_string_lossy(),
         "tmp": std::env::temp_dir().to_string_lossy(),
         "sep": std::path::MAIN_SEPARATOR.to_string(),
         "platform": match std::env::consts::OS { "macos" => "macos", "windows" => "windows", _ => "linux" },
         "session": std::env::var("BVL_SESSION").unwrap_or_else(|_| "default".into()),
-    }))
+    });
+    if let Some(b) = browser_choice() {
+        req["browser"] = b.into();
+    }
+    Ok(req)
 }
 
 /// Send one request and return its `res`, ignoring progress events (for output the CLI composes itself).
@@ -427,6 +449,35 @@ pub(crate) fn not_connected_hint(lost: &Value) -> String {
     }
 }
 
+fn ver_suffix(b: &Value) -> String {
+    b["extVersion"].as_str().map_or(String::new(), |v| format!("  v{v}"))
+}
+
+/// One line per browser: `a3f9  Google Chrome 131  v0.9.0  (current)`.
+fn browser_line(b: &Value) -> String {
+    let mut marks = vec![];
+    if b["current"] == true {
+        marks.push("current".to_string());
+    }
+    if b["lost"].is_object() {
+        marks.push(format!(
+            "lost, waiting up to {} s",
+            b["lost"]["waitSecs"].as_u64().unwrap_or(0)
+        ));
+    }
+    let marks = if marks.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", marks.join(", "))
+    };
+    format!(
+        "{}  {}{}{marks}",
+        b["id"].as_str().unwrap_or("?"),
+        b["browser"].as_str().unwrap_or("unknown browser"),
+        ver_suffix(b)
+    )
+}
+
 fn status(json_out: bool) -> Result<i32> {
     let c = paired();
     ensure_proxy(&c)?;
@@ -436,16 +487,13 @@ fn status(json_out: bool) -> Result<i32> {
         return Ok(0);
     }
     let p = &v["proxy"];
-    let idle = match p["idleTimeoutSecs"].as_u64() {
-        Some(0) | None => "disabled".to_string(),
-        Some(s) => format!("{s}s"),
-    };
     println!(
-        "proxy:     v{}, pid {}, port {}, idle timeout {idle}",
+        "proxy:     v{}, pid {}, port {}",
         p["version"].as_str().unwrap_or("?"),
         p["pid"],
         p["port"]
     );
+    let exts: Vec<&Value> = v["exts"].as_array().into_iter().flatten().collect();
     match v["ext"].as_object() {
         Some(e) => {
             let ver = e.get("extVersion").and_then(Value::as_str).unwrap_or("?");
@@ -467,6 +515,105 @@ fn status(json_out: bool) -> Result<i32> {
             }
         }
         None => println!("extension: not connected ({})", not_connected_hint(&v["extLost"])),
+    }
+    if exts.len() > 1 || (exts.len() == 1 && !v["ext"].is_object()) {
+        println!("browsers:");
+        for b in exts {
+            println!("  {}", browser_line(b));
+        }
+    }
+    Ok(0)
+}
+
+/// The proxy's `browsers` reply, polled until one is connected or `wait` has passed.
+fn browsers_with_wait(c: &Config, wait: Duration) -> Result<Vec<Value>> {
+    let end = Instant::now() + wait;
+    loop {
+        let mut ws = connect(c)?;
+        send(&mut ws, json!({"t":"browsers"}))?;
+        let v = recv(&mut ws)?;
+        let list = v["browsers"].as_array().cloned().unwrap_or_default();
+        if !list.is_empty() || Instant::now() >= end {
+            return Ok(list);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `bvl browser [list] [--json]` and `bvl browser switch <id|name-prefix> [--json]`.
+fn browser_cmd(args: &[String]) -> Result<i32> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let rest: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--json").collect();
+    let fail = |msg: &str, code: &str| -> Result<i32> {
+        if json_out {
+            println!("{}", json_error(msg, code));
+        } else {
+            eprintln!("bvl: {msg}");
+        }
+        Ok(1)
+    };
+    let switch = match rest.as_slice() {
+        [] => None,
+        [a] if a.as_str() == "list" => None,
+        [a, q] if a.as_str() == "switch" && !q.starts_with('-') => Some(q.as_str()),
+        _ => {
+            return fail(
+                "usage: bvl browser [list] | bvl browser switch <id|name-prefix> [--json]",
+                "bad_args",
+            )
+        }
+    };
+    let Some(c) = load() else {
+        return fail(
+            "Not paired. Run `bvl setup` to install the browser extension and pair.",
+            "not_paired",
+        );
+    };
+    let run = || -> Result<Value> {
+        ensure_proxy(&c)?;
+        match switch {
+            Some(q) => {
+                // Give a freshly started proxy a moment to see the extensions reconnect.
+                browsers_with_wait(&c, EXT_GRACE)?;
+                let mut ws = connect(&c)?;
+                send(&mut ws, json!({"t":"select","browser":q}))?;
+                recv(&mut ws)
+            }
+            None => Ok(json!({"t":"browsers","browsers":browsers_with_wait(&c, EXT_GRACE)?})),
+        }
+    };
+    let r = match run() {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("{e:#}"), "not_connected"),
+    };
+    if r["t"] == "error" {
+        return fail(
+            r["error"].as_str().unwrap_or("proxy error"),
+            r["code"].as_str().unwrap_or("bad_args"),
+        );
+    }
+    if switch.is_some() {
+        let b = &r["browser"];
+        if json_out {
+            println!("{}", json!({"success": true, "data": {"browser": b}}));
+        } else {
+            println!(
+                "✓ Using {} ({})",
+                b["browser"].as_str().unwrap_or("unknown browser"),
+                b["id"].as_str().unwrap_or("?")
+            );
+        }
+        return Ok(0);
+    }
+    let list = r["browsers"].as_array().cloned().unwrap_or_default();
+    if json_out {
+        println!("{}", json!({"success": true, "data": {"browsers": list}}));
+    } else if list.is_empty() {
+        println!("No browser connected ({}).", not_connected_hint(&Value::Null));
+    } else {
+        for b in &list {
+            println!("{}", browser_line(b));
+        }
     }
     Ok(0)
 }
@@ -544,21 +691,21 @@ fn local(args: Vec<String>) -> Result<i32> {
             };
             // A running proxy keeps the old secret in memory, so ask it to exit first (authenticated with
             // the OLD config). If that fails (no proxy / old secret already wrong) there is nothing to stop
-            // or it can't be stopped from here; it will exit on its idle timeout.
-            let stopped = load().is_some_and(|old| shutdown(&old, Exit::Restart));
+            // or it can't be stopped from here; it will exit by itself once it has nothing to do.
+            let stopped = load().is_some_and(|old| shutdown(&old));
             if embed::ext_dir().is_dir() {
                 embed::write_pairing(&secret, port)?;
             }
             save(&Config { secret, port })?;
             println!("Paired. Run `bvl status` to check the connection.");
             if !stopped && TcpStream::connect_timeout(&addr(port), Duration::from_millis(300)).is_ok() {
-                println!("Note: a proxy with the previous secret is still running; run `bvl stop` or wait for it to exit when idle.");
+                println!("Note: a proxy with the previous secret is still running; run `bvl stop` or wait for it to exit by itself.");
             }
             Ok(0)
         }
         Some("unpair") => {
             if let Some(c) = load() {
-                shutdown(&c, Exit::Stop);
+                shutdown(&c);
             }
             let _ = std::fs::remove_file(config_dir().join("config.json"));
             let _ = std::fs::remove_file(embed::ext_dir().join(embed::PAIRING));
@@ -568,7 +715,7 @@ fn local(args: Vec<String>) -> Result<i32> {
         Some("stop") => {
             println!(
                 "{}",
-                if load().is_some_and(|c| shutdown(&c, Exit::Stop)) {
+                if load().is_some_and(|c| shutdown(&c)) {
                     "Proxy stopped."
                 } else {
                     "Proxy not running."
@@ -580,14 +727,13 @@ fn local(args: Vec<String>) -> Result<i32> {
         Some("skills") => embed::skills(&args),
         Some("doctor") => doctor::run(&args),
         Some("status") => status(args.iter().any(|a| a == "--json")),
+        Some("browser") => browser_cmd(&args),
         Some("proxy") => {
             let c = paired();
-            let idle = flag(&args, "--idle-timeout").or_else(|| std::env::var("BVL_IDLE_TIMEOUT").ok());
-            let idle = idle.map_or(Ok(600), |s| s.parse()).context("invalid idle timeout")?;
             let port = flag(&args, "--port")
                 .map_or(Ok(c.port), |p| p.parse())
                 .context("invalid --port")?;
-            proxy::run(c.secret, port, idle)?;
+            proxy::run(c.secret, port)?;
             Ok(0)
         }
         Some("version") => {
@@ -599,7 +745,11 @@ fn local(args: Vec<String>) -> Result<i32> {
 }
 
 fn main() {
-    match local(std::env::args().skip(1).collect()) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = take_browser(&mut args);
+    let env = std::env::var("BVL_BROWSER").ok();
+    BROWSER.set(flag.or(env)).ok();
+    match local(args) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("bvl: {e:#}");

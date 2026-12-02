@@ -22,7 +22,11 @@ export interface CliResponse {
 export type ConnStatus = 'off' | 'waiting' | 'connected' | 'auth-failed';
 
 /** Why the extension switched itself off (absent: off by default, or by the user). */
-export type OffReason = 'idle' | 'stopped' | 'lost';
+export type OffReason = 'idle';
+
+/** Choices for the idle switch-off, in minutes. */
+export const IDLE_OFF_CHOICES = [5, 10, 30, 60] as const;
+export const DEFAULT_IDLE_OFF_MINUTES = 10;
 
 export interface Connection {
   status: ConnStatus;
@@ -32,8 +36,10 @@ export interface Connection {
   managed?: boolean;
   /** Effective port (from pairing.json when managed). */
   port?: number;
-  /** Set when the extension switched itself off because bvl went away; cleared on switch-on. */
+  /** Set when the extension switched itself off after the idle timeout; cleared on switch-on. */
   offReason?: OffReason;
+  /** ms timestamp of the last bvl activity (a request arriving or its response sent); set on switch-on. */
+  lastUse?: number;
 }
 
 export type Control = 'agent' | 'user';
@@ -120,6 +126,10 @@ export interface Settings {
   port: number;
   /** The popup's on/off switch. Off by default and after every browser start. */
   enabled: boolean;
+  /** Minutes without bvl use after which the extension switches itself off (5/10/30/60). */
+  idleOffMinutes: number;
+  /** 4 lowercase hex characters, generated once per browser profile; identifies it to the proxy. */
+  browserId: string;
 }
 
 /** Shape of `pairing.json` in the managed extension folder. */
@@ -154,6 +164,6 @@ export type PopupMessage =
   | { type: 'revoke'; tabId: number }
   | { type: 'focus'; tabId: number }
   | { type: 'revokeAll' }
-  | { type: 'settings'; settings: Partial<Settings> }
+  | { type: 'settings'; settings: Partial<Omit<Settings, 'browserId'>> }
   | { type: 'guardrails'; guardrails: Partial<Guardrails> }
   | { type: 'repair' };

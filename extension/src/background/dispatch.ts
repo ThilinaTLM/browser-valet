@@ -127,6 +127,7 @@ export function withUsage(cmd: Command, e: UserError): string {
 function splitCommand(argv: string[]): { name: string | undefined; rest: string[] } {
   const withValue = new Set([
     '--session',
+    '--browser',
     '--timeout',
     '--max-output',
     '--allowed-domains',
@@ -194,7 +195,7 @@ async function raceDialog(ctx: Ctx, run: Promise<Result | undefined>): Promise<R
 
 /** The proxy's `NOT_CONNECTED` text (cli/src/proxy.rs): what an agent sees while the switch is off. */
 export const SWITCHED_OFF =
-  'browser extension is not connected. It is switched off by default, and switches itself off when bvl stops or has been idle, and when the browser restarts. Ask the user to click the Browser Valet icon in their browser and switch it on, then retry. If it was never installed, the user runs `bvl setup` first.';
+  'browser extension is not connected. It is switched off by default, and switches itself off after a while without bvl use and when the browser restarts. Ask the user to click the Browser Valet icon in their browser and switch it on, then retry. If it was never installed, the user runs `bvl setup` first.';
 
 export async function execute(
   req: CliRequest,

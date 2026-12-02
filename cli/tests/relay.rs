@@ -104,7 +104,7 @@ fn send(ws: &mut Ws, v: Value) {
 
 /// Full handshake; Err(text) if rejected at upgrade or by an `error` message.
 fn try_connect(port: u16, role: &str, origin: Option<&str>, secret_mac_ok: bool) -> Result<Ws, String> {
-    let info = json!({"browser":"Test Chrome 1","extVersion":"9.9.9"});
+    let info = json!({"browser":"Test Chrome 1","extVersion":"9.9.9","browserId":"b001"});
     try_connect_info(port, role, origin, secret_mac_ok, info)
 }
 fn try_connect_info(
@@ -166,12 +166,18 @@ fn handshake_and_status() {
     let p = start(&[]);
     let s = status(&p);
     assert_eq!(s["proxy"]["port"], p.port);
-    assert_eq!(s["proxy"]["idleTimeoutSecs"], 600);
+    assert!(s["proxy"]["idleTimeoutSecs"].is_null());
     assert!(s["ext"].is_null());
+    assert_eq!(s["exts"], json!([]));
     let _e = ext(&p);
+    let s = status(&p);
     assert_eq!(
-        status(&p)["ext"],
-        json!({"browser":"Test Chrome 1","extVersion":"9.9.9"})
+        s["ext"],
+        json!({"browser":"Test Chrome 1","extVersion":"9.9.9","browserId":"b001"})
+    );
+    assert_eq!(
+        s["exts"],
+        json!([{"id":"b001","browser":"Test Chrome 1","extVersion":"9.9.9","managed":false,"current":true}])
     );
 }
 
@@ -317,7 +323,8 @@ fn shutdown_fails_pending_requests_and_cancels_in_extension() {
     ids.sort_by_key(|v| v.as_u64());
     cancelled.sort_by_key(|v| v.as_u64());
     assert_eq!(ids, cancelled);
-    assert_eq!(recv(&mut e), json!({"t":"bye","reason":"stop"}));
+    // No `bye`: the connection is just closed.
+    assert!(matches!(e.read(), Ok(Message::Close(_)) | Err(_)));
     assert!(wait_exit(&mut p, 5));
 }
 
@@ -385,7 +392,7 @@ fn ext_version() -> String {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 fn live_ext(p: &Proxy) -> Ws {
-    let info = json!({"browser":"Test Chrome 1","extVersion":ext_version()});
+    let info = json!({"browser":"Test Chrome 1","extVersion":ext_version(),"browserId":"b001"});
     try_connect_info(p.port, "ext", Some(EXT_ORIGIN), true, info).unwrap()
 }
 fn probing(wake_ms: &str) -> Proxy {
@@ -408,8 +415,8 @@ fn silent_extension_is_dropped_and_status_says_so() {
     assert!(s["extLost"]["waitSecs"].as_u64().unwrap() <= 4);
     assert!(t.elapsed() < Duration::from_secs(4));
     assert_eq!(try_recv(&mut e, 500), Some(json!({"t":"ping"})));
-    // A live but slow worker is told to reconnect rather than switch itself off.
-    assert_eq!(try_recv(&mut e, 500), Some(json!({"t":"bye","reason":"restart"})));
+    // The connection is just closed (no `bye`): the extension reconnects by itself.
+    assert_eq!(try_recv(&mut e, 500), None);
 }
 
 #[test]
@@ -664,39 +671,20 @@ fn no_extension_errors_after_wait() {
 }
 
 #[test]
-fn idle_timeout_exits() {
-    let mut p = start(&["--idle-timeout", "1"]);
-    assert!(wait_exit(&mut p, 5));
-}
-
-#[test]
-fn idle_exit_says_bye_to_the_extension() {
-    let mut p = start(&["--idle-timeout", "1"]);
+fn shutdown_closes_extensions_without_bye() {
+    let mut p = start(&[]);
     let mut e = ext(&p);
-    assert_eq!(recv(&mut e), json!({"t":"bye","reason":"idle"}));
-    assert!(wait_exit(&mut p, 5));
-}
-
-#[test]
-fn shutdown_reason_reaches_the_extension() {
-    for (sent, said) in [
-        (json!("restart"), "restart"),
-        (json!("stop"), "stop"),
-        (Value::Null, "stop"),
-        (json!("bogus"), "stop"),
-    ] {
-        let mut p = start(&[]);
-        let mut e = ext(&p);
-        let mut c = cli(&p);
-        let mut msg = json!({"t":"shutdown"});
-        if !sent.is_null() {
-            msg["reason"] = sent;
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"shutdown","reason":"stop"}));
+    assert_eq!(recv(&mut c)["t"], "ok");
+    loop {
+        match e.read() {
+            Ok(Message::Text(t)) => panic!("unexpected message {t}"),
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
         }
-        send(&mut c, msg);
-        assert_eq!(recv(&mut c)["t"], "ok");
-        assert_eq!(recv(&mut e), json!({"t":"bye","reason":said}));
-        assert!(wait_exit(&mut p, 5));
     }
+    assert!(wait_exit(&mut p, 5));
 }
 
 #[test]
@@ -842,12 +830,15 @@ fn managed_update_removes_stale_files_but_keeps_pairing() {
 #[test]
 fn unmanaged_or_current_ext_gets_no_update() {
     let p = start(&[]);
-    let mut e = ext_with(&p, json!({"browser":"T","extVersion":"0.0.1","managed":false}));
+    let mut e = ext_with(
+        &p,
+        json!({"browser":"T","extVersion":"0.0.1","managed":false,"browserId":"b001"}),
+    );
     assert!(no_update_before_req(&p, &mut e));
     assert!(!p.dir.join("extension").exists());
     let mut e = ext_with(
         &p,
-        json!({"browser":"T","extVersion":env!("CARGO_PKG_VERSION"),"managed":true}),
+        json!({"browser":"T","extVersion":env!("CARGO_PKG_VERSION"),"managed":true,"browserId":"b001"}),
     );
     assert!(no_update_before_req(&p, &mut e));
     assert!(!p.dir.join("extension").exists());
@@ -1276,4 +1267,393 @@ fn cli_status_waits_briefly_for_the_extension() {
     let _e = t.join().unwrap();
     let s = String::from_utf8_lossy(&s.stdout).to_string();
     assert!(s.contains("extension: Test Chrome 1"), "{s}");
+}
+
+// ---- several browsers, current selection, proxy exit ----
+
+fn browser(p: &Proxy, id: &str, name: &str) -> Ws {
+    let info = json!({"browser":name,"extVersion":"9.9.9","browserId":id});
+    try_connect_info(p.port, "ext", Some(EXT_ORIGIN), true, info).unwrap()
+}
+fn two(p: &Proxy) -> (Ws, Ws) {
+    let a = browser(p, "a3f9", "Google Chrome 131");
+    let b = browser(p, "7c02", "Brave 131");
+    // The proxy sees them in this order only once both are registered.
+    let end = Instant::now() + Duration::from_secs(3);
+    while status(p)["exts"].as_array().unwrap().len() < 2 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (a, b)
+}
+fn current(p: &Proxy) -> Value {
+    status(p)["exts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["current"] == true)
+        .map_or(Value::Null, |b| b["id"].clone())
+}
+fn wait_current(p: &Proxy, id: &str, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if current(p) == json!(id) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+/// Send a request and answer it from `e`; returns the `req` the extension saw and the CLI's messages up to `res`.
+fn roundtrip(p: &Proxy, e: &mut Ws, req: Value) -> (Value, Vec<Value>) {
+    let mut c = cli(p);
+    send(&mut c, json!({"t":"req","req":req}));
+    let r = recv(e);
+    assert_eq!(r["t"], "req");
+    send(e, json!({"t":"res","id":r["id"],"res":{"exitCode":0,"stdout":"ok\n"}}));
+    let mut got = vec![];
+    loop {
+        let m = recv(&mut c);
+        let done = m["t"] == "res";
+        got.push(m);
+        if done {
+            return (r["req"].clone(), got);
+        }
+    }
+}
+
+#[test]
+fn first_browser_stays_current_and_requests_route_by_name() {
+    let p = start(&[]);
+    let (mut a, mut b) = two(&p);
+    assert_eq!(current(&p), "a3f9");
+    assert_eq!(status(&p)["ext"]["browserId"], "a3f9");
+    // Default: the current browser. The one-time hint comes first.
+    let (seen, got) = roundtrip(&p, &mut a, json!({"argv":["x"]}));
+    assert_eq!(seen["argv"], json!(["x"]));
+    assert_eq!(
+        got[0],
+        json!({"t":"event","stderr":"note: 2 browsers connected, using Google Chrome 131 (a3f9); see bvl browser list\n"})
+    );
+    // Only once while the set is unchanged.
+    let (_, got) = roundtrip(&p, &mut a, json!({"argv":["x"]}));
+    assert_eq!(got.len(), 1);
+    // `browser` in the envelope: by id, by case-insensitive name prefix; the extension never sees it.
+    let (seen, _) = roundtrip(&p, &mut b, json!({"argv":["x"],"browser":"7c02"}));
+    assert!(seen.get("browser").is_none(), "{seen}");
+    let (seen, _) = roundtrip(&p, &mut b, json!({"argv":["y"],"browser":"BRA"}));
+    assert_eq!(seen["argv"], json!(["y"]));
+    // Choosing a browser for one command does not change `current`.
+    assert_eq!(current(&p), "a3f9");
+    // A third browser changes the set: one more hint.
+    let _c = browser(&p, "ee11", "Microsoft Edge 131");
+    let (_, got) = roundtrip(&p, &mut a, json!({}));
+    assert!(got[0]["stderr"]
+        .as_str()
+        .unwrap()
+        .starts_with("note: 3 browsers connected"));
+}
+
+#[test]
+fn no_hint_for_a_single_browser() {
+    let p = start(&[]);
+    let mut a = browser(&p, "a3f9", "Google Chrome 131");
+    let (_, got) = roundtrip(&p, &mut a, json!({}));
+    assert_eq!(got.len(), 1);
+}
+
+#[test]
+fn named_browser_not_connected_waits_then_lists_the_connected_ones() {
+    let p = start(&[]);
+    let (_a, _b) = two(&p);
+    let mut c = cli(&p);
+    let t = Instant::now();
+    send(&mut c, json!({"t":"req","req":{"browser":"edge"}}));
+    let r = recv(&mut c);
+    assert!(t.elapsed() >= Duration::from_millis(350));
+    assert_eq!(r["res"]["code"], "not_connected");
+    let msg = r["res"]["stderr"].as_str().unwrap();
+    assert!(
+        msg.contains("'edge'") && msg.contains("a3f9 Google Chrome 131") && msg.contains("7c02 Brave 131"),
+        "{msg}"
+    );
+    // A named browser that connects while we wait gets the request.
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"req","req":{"browser":"micro","argv":["z"]}}));
+    std::thread::sleep(Duration::from_millis(150));
+    let mut e = browser(&p, "ee11", "Microsoft Edge 131");
+    let r = recv(&mut e);
+    assert_eq!(r["req"]["argv"], json!(["z"]));
+}
+
+#[test]
+fn ambiguous_named_browser_is_bad_args() {
+    let p = start(&[]);
+    let _a = browser(&p, "a3f9", "Google Chrome 131");
+    let _b = browser(&p, "7c02", "Google Chrome Beta 132");
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"req","req":{"browser":"google"}}));
+    let r = recv(&mut c);
+    assert_eq!(r["res"]["code"], "bad_args");
+    assert!(r["res"]["stderr"].as_str().unwrap().contains("matches several"));
+}
+
+#[test]
+fn clean_close_hands_current_to_the_earliest_remaining_browser() {
+    let p = start(&[]);
+    let mut a = browser(&p, "a3f9", "Google Chrome 131");
+    let _b = browser(&p, "7c02", "Brave 131");
+    let _c = browser(&p, "ee11", "Microsoft Edge 131");
+    assert!(wait_current(&p, "a3f9", 2));
+    a.close(None).ok();
+    a.flush().ok();
+    assert!(wait_current(&p, "7c02", 3));
+    let s = status(&p);
+    assert!(s["extLost"].is_null());
+    assert_eq!(s["exts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn lost_current_keeps_its_slot_for_the_wake_window_then_hands_over() {
+    let p = start(&[]); // wake window 1500 ms, ext wait 400 ms
+    let (a, mut b) = two(&p);
+    a.get_ref().shutdown(std::net::Shutdown::Both).ok();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(300));
+    let s = status(&p);
+    assert_eq!(s["extLost"]["reason"], "vanished");
+    assert!(s["ext"].is_null(), "{s}");
+    let list = s["exts"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list[1]["id"] == "a3f9" && list[1]["current"] == true && list[1]["lost"]["waitSecs"].is_u64());
+    // A request without a name waits for it (it is still the current browser) …
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"req","req":{"argv":["w"]}}));
+    assert_eq!(recv(&mut c)["t"], "event");
+    // … and goes to the next browser once the wake window has passed.
+    let r = recv(&mut b);
+    assert_eq!(r["req"]["argv"], json!(["w"]));
+    assert!(wait_current(&p, "7c02", 1));
+    assert!(status(&p)["extLost"].is_null());
+}
+
+#[test]
+fn lost_current_that_reconnects_keeps_its_place() {
+    let p = start(&[]);
+    let (a, _b) = two(&p);
+    a.get_ref().shutdown(std::net::Shutdown::Both).ok();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(300));
+    let _a = browser(&p, "a3f9", "Google Chrome 131");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(current(&p), "a3f9");
+}
+
+#[test]
+fn same_browser_id_replaces_the_old_connection() {
+    let p = start(&[]);
+    let mut old = browser(&p, "a3f9", "Google Chrome 131");
+    let mut new = browser(&p, "a3f9", "Google Chrome 131");
+    let s = status(&p);
+    assert_eq!(s["exts"].as_array().unwrap().len(), 1);
+    assert!(s["extLost"].is_null());
+    // The old connection is closed; requests go to the new one.
+    assert!(matches!(old.read(), Ok(Message::Close(_)) | Err(_)));
+    let (_, got) = roundtrip(&p, &mut new, json!({}));
+    assert_eq!(got.len(), 1);
+}
+
+#[test]
+fn extensions_without_browser_id_are_separate_browsers() {
+    let p = start(&[]);
+    let info = json!({"browser":"Old Chrome","extVersion":"9.9.9"});
+    let _a = try_connect_info(p.port, "ext", Some(EXT_ORIGIN), true, info.clone()).unwrap();
+    let _b = try_connect_info(p.port, "ext", Some(EXT_ORIGIN), true, info).unwrap();
+    assert_eq!(status(&p)["exts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn browsers_and_select_messages() {
+    let p = start(&[]);
+    let (_a, _b) = two(&p);
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"browsers"}));
+    let r = recv(&mut c);
+    assert_eq!(r["t"], "browsers");
+    assert_eq!(
+        r["browsers"],
+        json!([
+            {"id":"a3f9","browser":"Google Chrome 131","extVersion":"9.9.9","managed":false,"current":true},
+            {"id":"7c02","browser":"Brave 131","extVersion":"9.9.9","managed":false,"current":false},
+        ])
+    );
+    // By name prefix.
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"select","browser":"brave"}));
+    let r = recv(&mut c);
+    assert_eq!(r["t"], "ok");
+    assert_eq!(r["browser"]["id"], "7c02");
+    assert_eq!(current(&p), "7c02");
+    assert_eq!(status(&p)["ext"]["browserId"], "7c02");
+    // By id.
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"select","browser":"a3f9"}));
+    assert_eq!(recv(&mut c)["t"], "ok");
+    assert_eq!(current(&p), "a3f9");
+    // No match, and ambiguous.
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"select","browser":"firefox"}));
+    let r = recv(&mut c);
+    assert_eq!((r["t"].as_str(), r["code"].as_str()), (Some("error"), Some("bad_args")));
+    assert!(r["error"].as_str().unwrap().contains("a3f9 Google Chrome 131"));
+    let _third = browser(&p, "ee11", "Brave 130");
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"select","browser":"BRAVE"}));
+    let r = recv(&mut c);
+    assert_eq!(r["code"], "bad_args");
+    assert!(r["error"].as_str().unwrap().contains("several"), "{r}");
+    assert_eq!(current(&p), "a3f9");
+}
+
+fn exiting(ms: &str) -> Proxy {
+    start_env(&[], &[("BVL_EXIT_AFTER_MS", ms)])
+}
+
+#[test]
+fn proxy_exits_after_quiet() {
+    let mut p = exiting("600");
+    assert!(wait_exit(&mut p, 5));
+}
+
+#[test]
+fn proxy_stays_while_an_extension_is_connected() {
+    let mut p = exiting("500");
+    let mut e = ext(&p);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(p.child.try_wait().unwrap().is_none());
+    e.close(None).ok();
+    e.flush().ok();
+    assert!(wait_exit(&mut p, 5));
+}
+
+#[test]
+fn proxy_stays_while_a_cli_connection_is_open() {
+    let mut p = exiting("500");
+    let c = cli(&p);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(p.child.try_wait().unwrap().is_none());
+    drop(c);
+    assert!(wait_exit(&mut p, 5));
+}
+
+#[test]
+fn proxy_stays_through_a_loss_window() {
+    let mut p = start_env(&[], &[("BVL_EXIT_AFTER_MS", "400"), ("BVL_EXT_WAKE_MS", "1500")]);
+    let e = ext(&p);
+    e.get_ref().shutdown(std::net::Shutdown::Both).ok();
+    drop(e);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(p.child.try_wait().unwrap().is_none(), "exited inside the wake window");
+    assert!(wait_exit(&mut p, 5));
+}
+
+#[test]
+fn proxy_stays_while_a_request_is_pending() {
+    let mut p = exiting("500");
+    let mut e = ext(&p);
+    let mut c = cli(&p);
+    send(&mut c, json!({"t":"req","req":{}}));
+    let r = recv(&mut e);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(p.child.try_wait().unwrap().is_none());
+    send(&mut e, json!({"t":"res","id":r["id"],"res":{"exitCode":0,"stdout":""}}));
+    assert_eq!(recv(&mut c)["t"], "res");
+}
+
+fn bvl_env(p: &Proxy, args: &[&str], env: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bvl"))
+        .args(args)
+        .env("BVL_CONFIG_DIR", &p.dir)
+        .env("BVL_PORT", p.port.to_string())
+        .env_remove("BVL_BROWSER")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_browser_list_and_switch() {
+    let p = start(&[]);
+    let (_a, _b) = two(&p);
+    let o = bvl(&p, &["browser"]);
+    let t = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{t} {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        t,
+        "a3f9  Google Chrome 131  v9.9.9  (current)\n7c02  Brave 131  v9.9.9\n"
+    );
+    assert_eq!(bvl(&p, &["browser", "list"]).stdout, o.stdout);
+    let j: Value = serde_json::from_slice(&bvl(&p, &["browser", "list", "--json"]).stdout).unwrap();
+    assert_eq!(j["success"], true);
+    assert_eq!(j["data"]["browsers"][1]["id"], "7c02");
+    assert_eq!(j["data"]["browsers"][0]["current"], true);
+    let o = bvl(&p, &["browser", "switch", "bra"]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "✓ Using Brave 131 (7c02)\n");
+    assert_eq!(current(&p), "7c02");
+    let j: Value = serde_json::from_slice(&bvl(&p, &["browser", "switch", "a3f9", "--json"]).stdout).unwrap();
+    assert_eq!(j["data"]["browser"]["id"], "a3f9");
+    let o = bvl(&p, &["browser", "switch", "firefox", "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    let j: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (j["success"].clone(), j["code"].clone()),
+        (json!(false), json!("bad_args"))
+    );
+    let o = bvl(&p, &["browser", "switch", "firefox"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no connected browser matches"));
+    assert_eq!(bvl(&p, &["browser", "bogus"]).status.code(), Some(1));
+    let s = bvl(&p, &["status"]);
+    let t = String::from_utf8_lossy(&s.stdout).to_string();
+    assert!(t.contains("browsers:") && t.contains("7c02  Brave 131"), "{t}");
+}
+
+#[test]
+fn cli_browser_flag_is_sent_in_the_request_and_beats_the_env_var() {
+    let p = start(&[]);
+    let (_a, b) = two(&p);
+    let answer = |mut e: Ws| {
+        std::thread::spawn(move || {
+            let r = recv(&mut e);
+            send(
+                &mut e,
+                json!({"t":"res","id":r["id"],"res":{"exitCode":0,"stdout":"hi\n"}}),
+            );
+            r["req"].clone()
+        })
+    };
+    // The flag is removed from argv and travels as `req.browser`.
+    let t = answer(b);
+    let o = bvl_env(&p, &["--browser", "brave", "tabs"], &[("BVL_BROWSER", "chrome")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let req = t.join().unwrap();
+    assert_eq!(req["argv"], json!(["tabs"]));
+    assert!(req.get("browser").is_none());
+}
+
+#[test]
+fn cli_browser_env_var_picks_a_browser() {
+    let p = start(&[]);
+    let (_a, b) = two(&p);
+    let t = std::thread::spawn(move || {
+        let mut b = b;
+        let r = recv(&mut b);
+        send(
+            &mut b,
+            json!({"t":"res","id":r["id"],"res":{"exitCode":0,"stdout":"hi\n"}}),
+        );
+        r
+    });
+    let o = bvl_env(&p, &["tabs"], &[("BVL_BROWSER", "7c02")]);
+    assert!(o.status.success());
+    assert_eq!(t.join().unwrap()["req"]["argv"], json!(["tabs"]));
 }

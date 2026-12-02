@@ -11,21 +11,21 @@ You stay in control: agents only touch tabs they opened or tabs you explicitly a
 
 ```mermaid
 flowchart LR
-  CLI["bvl (Rust)<br/>thin client: argv in, output out"] -->|WebSocket, mutual HMAC| P["bvl proxy<br/>stateless relay, exits when idle"]
+  CLI["bvl (Rust)<br/>thin client: argv in, output out"] -->|WebSocket, mutual HMAC| P["bvl proxy<br/>stateless relay, exits when no browser is connected"]
   EXT["Extension (TypeScript)<br/>source of truth: sessions, tabs, refs,<br/>parsing, help, consent, activity"] -->|WebSocket, mutual HMAC| P
   EXT -->|chrome.debugger| T[your tabs]
 ```
 
 - **Simple by design.** The CLI sends raw arguments; the extension parses, runs and formats
-  everything (so new commands are extension-only). The proxy keeps no state and exits after 10
-  idle minutes; the next `bvl` command starts it again.
+  everything (so new commands are extension-only). The proxy keeps no state and exits a minute
+  after no browser is connected; the next `bvl` command starts it again.
 - **Cross-platform.** One Rust binary for Linux, macOS and Windows; works with Chrome, Edge,
   Brave and other Chromium browsers (≥127).
 - **Consent first.** Agent-opened tabs are the agent's. Any other tab needs your approval in a
   popup; you can revoke control at any time (popup, or close Chrome's "debugging" bar).
   `open <url>` never navigates away from a tab you shared; it opens an agent tab instead.
-  The extension is off until you switch it on, and switches itself off when `bvl` stops or goes
-  idle. Switching it off ends all control and clears every grant.
+  The extension is off until you switch it on, and switches itself off after 10 minutes (configurable)
+  without `bvl` use. Switching it off ends all control and clears every grant.
 - **One binary.** `bvl` contains the extension and the agent skills, always version-matched.
 
 ## Install
@@ -116,10 +116,15 @@ There is no pairing step. `setup` puts a `pairing.json` with the shared secret i
 folder, and the extension reads it from there.
 
 **The on/off switch.** The extension is off by default, so no agent can reach your browser until
-you switch it on in the popup. It switches itself off again when `bvl` goes away: after `bvl stop`,
-after the background `bvl` process exits because it was idle (10 minutes by default,
-`BVL_IDLE_TIMEOUT`), if that process dies, and when the browser restarts. Switching off (by hand or
-automatically) ends control of every tab. While it is off the toolbar icon is grey, and agents are
+you switch it on in the popup. It switches itself off again after a while without `bvl` use (5, 10, 30 or 60 minutes, 10 by
+default; set it in the popup's Settings) and when the browser restarts. Stopping or restarting `bvl`
+does not switch it off: the extension reconnects to the next `bvl` process. Switching off (by hand or
+automatically) ends control of every tab.
+
+**Several browsers.** Switch the extension on in more than one browser or profile and all of them
+connect. Commands go to the first one that connected; `bvl browser list` shows them, `bvl browser
+switch <id|name>` changes the current one, and `--browser <id|name>` or `BVL_BROWSER` picks one for a
+single command or agent. While it is off the toolbar icon is grey, and agents are
 told to ask you to switch it on.
 
 **Updates.** After you update `bvl`, the next connection notices that the extension is a
@@ -208,7 +213,7 @@ Controlled tabs show an **AI** badge on the toolbar icon.
 |---|---|
 | `BVL_PORT` | Proxy port (default `47823`; set it before `bvl setup`, or use `bvl pair --port` / the popup's Settings for manual pairing) |
 | `BVL_SESSION` | Default session name |
-| `BVL_IDLE_TIMEOUT` | Proxy idle shutdown in seconds (default 600, `0` = never) |
+| `BVL_BROWSER` | Default browser (id or name prefix) when several are connected; `--browser` wins |
 | `BVL_CONFIG_DIR` | Override the config directory (tests); also the data and log directories unless `BVL_DATA_DIR` is set |
 | `BVL_DATA_DIR` | Override the data directory (extension, skills, `proxy.log`) |
 

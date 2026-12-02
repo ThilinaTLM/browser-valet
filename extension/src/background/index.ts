@@ -3,6 +3,7 @@
 
 import type { PopupMessage } from '../shared';
 import { connect, disconnect, startKeepAlive } from './connection';
+import { checkIdle, onIdleExpire, scheduleIdle } from './idle';
 import { loadState, regenerateSecret, save, state, updateSettings } from './state';
 import { setReady, syncAll } from './navigation-guard';
 import { loadGuardrails, updateGuardrails } from './guardrails';
@@ -26,6 +27,13 @@ const ready = loadState().then(async () => {
   await refreshGlobalBadge();
   await refreshIcon();
   await cdp.releaseUncontrolled();
+  scheduleIdle();
+  connect();
+});
+
+// Idle expiry: switch off (grants revoked, approvals denied) and drop the connection.
+onIdleExpire(async () => {
+  await setEnabled(false, 'idle');
   connect();
 });
 
@@ -34,7 +42,13 @@ setReady(ready);
 chrome.runtime.onStartup.addListener(() => void ready.then(connect));
 chrome.runtime.onInstalled.addListener(() => void ready.then(connect));
 void chrome.alarms.create('bvl-keepalive', { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(() => void ready.then(connect));
+chrome.alarms.onAlarm.addListener(
+  () =>
+    void ready
+      .then(checkIdle)
+      .catch(() => undefined)
+      .then(connect),
+);
 startKeepAlive();
 
 async function handle(msg: PopupMessage): Promise<void> {
@@ -60,6 +74,12 @@ async function handle(msg: PopupMessage): Promise<void> {
       break;
     case 'settings': {
       const { enabled, ...rest } = msg.settings;
+      // The idle limit alone changes nothing about the connection.
+      if (enabled === undefined && Object.keys(rest).every((k) => k === 'idleOffMinutes')) {
+        await updateSettings(rest);
+        scheduleIdle();
+        break;
+      }
       // Switching off: cut the connection first, so no request is accepted while the grants are
       // being revoked (`execute` also refuses once `settings.enabled` is false).
       if (enabled === false) disconnect();

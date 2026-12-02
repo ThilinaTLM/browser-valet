@@ -6,30 +6,33 @@ Message formats: [protocol.md](protocol.md).
 
 ## Rules
 
-- **MUST** keep the proxy free of durable state. Its memory holds only the extension connection, pending requests and the idle clock. *Why:* the CLI starts it on demand and it exits when idle. Anything stored there would be lost silently.
+- **MUST** keep the proxy free of durable state. Its memory holds only the extension connections, the current browser, recorded losses, pending requests and the exit clock. *Why:* the CLI starts it on demand and it exits when quiet. Anything stored there would be lost silently.
 - **MUST** keep the managed folder path (`<data>/browser-valet/extension`) and the `config.json` / `pairing.json` keys (`secret`, `port`) stable once released. *Why:* the user picked that folder once in Load unpacked. Moving it or renaming keys strands every install. (It moved from `<config>` to `<data>` before the first release.)
 - **MUST** auto-update only managed extensions, and only when the binary embeds an extension of a different version. *Why:* a dev build loaded from `extension/dist` must never be overwritten. `bvl status` only reports its mismatch.
 - **Default:** new fields in the extension's `State` must have a default in `initial()`, or be optional and treated as absent by every reader (`refDocStart`). *Why:* stored and handed-off state is spread over `initial()`, so state from an older version lacks the field.
 - **Default:** `State.sessions[s].sites` (hosts the session has visited, for `navigate-new-site`) and `Approval.action` are optional; code treats a missing value as empty/none, so state from an older version still loads.
 - **Default:** the user's guardrail policy (`guardrails` in `chrome.storage.local`: `maxOutput`, `contentBoundaries`, `allowedDomains`, `confirm`) is read by `loadGuardrails` through `sanitize`, so a missing or malformed key falls back to `DEFAULT_GUARDRAILS` (everything off). It is not part of `State`, so it is untouched by handoff and by revoke. *Why:* it is the user's setting, not session state; turning the switch off must not erase it.
-- **Default:** one extension connection at a time; the newest authenticated one replaces the old one. The replaced extension sees its connection end without a `bye` and switches itself off.
+- **Default:** one connection per `browserId`; several browsers can be connected and one is current (rules in [protocol.md](protocol.md#extension-connection)). The current choice lives only in proxy memory: the proxy exits only when no browser is connected, so nothing worth keeping is lost. *Why:* most users run one browser and never see the choice; `bvl browser switch`, `--browser` and `BVL_BROWSER` cover the rest.
 
 ## The on/off switch
 
-`settings.enabled` (`chrome.storage.local` `enabled`) is the popup's switch. Code: `switch.ts` (`setEnabled`, `revokeAll`, `refreshIcon`), `connection.ts` (`onclose`), `state.ts` (`loadState`).
+`settings.enabled` (`chrome.storage.local` `enabled`) is the popup's switch. Only the user switches it on, and only the extension switches it off: the proxy and the CLI never do. Code: `switch.ts` (`setEnabled`, `revokeAll`, `refreshIcon`), `idle.ts` (idle switch-off), `connection.ts` (`onclose`), `state.ts` (`loadState`).
 
 | Event | Switch |
 |---|---|
 | First install, browser start, extension reloaded or re-enabled in Chrome (no `chrome.storage.session` `state` and no handoff) | forced **off** in `loadState` |
 | Service-worker restart (session `state` exists), self-update reload (handoff restored) | unchanged |
-| Authenticated connection ends after `bye` `idle` / `stop`, or with no `bye` (proxy crashed or was killed, or another extension replaced this one) | **off**, `conn.offReason` = `idle` / `stopped` / `lost` |
-| Connection ends after `bye` `restart` (CLI version restart, `bvl pair`, `doctor --fix`, or the proxy dropping an extension that failed its liveness probe) | unchanged; reconnects |
-| The extension closes the socket itself (`disconnect()`), or is reloading for a self-update | unchanged |
+| No bvl activity for `idleOffMinutes` (5 / 10 / 30 / 60, default 10; popup setting in `chrome.storage.local`) | **off**, `conn.offReason` = `idle` |
+| Any connection end: `bvl stop`, `unpair`, version restart, proxy crash or quiet exit, liveness drop, the extension's own `disconnect()` or self-update | unchanged; reconnects (retries every 1 s while on) |
+| An extension from before this change, until it has updated, still switches off when its connection ends | **off** once; the user switches it on again |
 | Never authenticated (no proxy listening, auth failed) | unchanged; keeps retrying (every 1 s, 5 s after an auth failure) |
 | User flips the switch | as set; switching on clears `offReason` |
 
 - **MUST** go through `setEnabled` for every change: it persists `enabled`, revokes all control when switching off, records `offReason` and updates the toolbar icon and title. *Why:* manual and automatic off must behave the same (see [security.md](security.md#consent-model)).
 - **MUST NOT** switch on from anything but the popup's `settings` message. *Why:* switching on is the user's decision.
+- **MUST** keep the idle switch-off without a "never" choice. *Why:* the switch is the emergency stop, so control must always end eventually (see [security.md](security.md#consent-model)).
+- **Idle clock** (`idle.ts`). Activity is a `req` arriving and a `res` being sent; pings, probes and reconnects are not. The clock does not run while a request is in flight (an approval prompt is always inside one) and restarts when the last one ends. `conn.lastUse` (ms, `chrome.storage.session`) is set on switch-on, kept through a handoff (a missing one counts as now), and checked by a precise `setTimeout` and the 30 s `bvl-keepalive` alarm, so a worker restart does not lose it. Changing `idleOffMinutes` does not reset it; a shorter limit that has already passed switches off at once. Expiry logs `switched off: no bvl activity for N min`.
+- **Browser id.** `browserId` (4 hex characters, `chrome.storage.local`) is generated once by `loadState` and sent in the auth `info`. Each profile has its own. The popup shows it.
 - The toolbar icon is the grey `icons/icon-off-*.png` while off. The manifest's `default_icon` is the off icon, so the icon is right before the worker runs; `refreshIcon` sets the normal one when on.
 - A killed service worker runs no `onclose`, so it stays on and reconnects. The 20 s keep-alive makes this rare.
 
@@ -38,10 +41,10 @@ Message formats: [protocol.md](protocol.md).
 | Process / store | Lifetime | Survives |
 |---|---|---|
 | CLI | one command | — |
-| Proxy | started detached by the CLI on demand. Exits after `BVL_IDLE_TIMEOUT` (default 600 s, `0` = never) with no requests in flight. Pings don't count as activity. Before exiting it sends the extension `bye` (`idle`, or the `shutdown` reason), which switches the extension off unless it is `restart`. | nothing; it holds no durable state |
+| Proxy | started detached by the CLI on demand. Exits after `BVL_EXIT_AFTER_MS` (default 60 s) with no browser connected, no CLI connection, no request in flight and no loss in its wake window. Switched-on extensions keep it alive. | nothing; it holds no durable state |
 | Extension service worker | killed by Chrome when idle. The 20 s keep-alive ping and a 30 s alarm limit this. | `chrome.storage.session` |
 | `chrome.storage.session` `state` (tabs, grants, sessions, refs, iframe sessions, frame scope, approvals, log) | until the extension is reloaded or disabled, or the browser restarts | SW and proxy restarts; self-update (via handoff). Approvals are dropped on every load; iframe sessions are dropped on handoff |
-| `chrome.storage.local` (`secret`, `port`, `enabled`, `paired`, `handoff`, `updateTried`, `guardrails`) | persistent | everything except uninstall (`enabled` is reset to off on a fresh start, see [The on/off switch](#the-onoff-switch)) |
+| `chrome.storage.local` (`secret`, `port`, `enabled`, `paired`, `handoff`, `updateTried`, `guardrails`, `idleOffMinutes`, `browserId`) | persistent | everything except uninstall (`enabled` is reset to off on a fresh start, see [The on/off switch](#the-onoff-switch)) |
 | In memory (debugger attachments, console/error and network buffers, approval waiters, in-flight requests, held modifier keys) | SW lifetime | nothing |
 
 ## Persisted files (CLI side)
@@ -105,7 +108,8 @@ Request lifecycle rules (in the proxy):
 | Managed folder path, persisted file keys | High | stay compatible or migrate; test with `cli/tests/relay.rs` update tests |
 | Update/handoff flow | Medium | manual test of an old managed extension updating with an agent tab open |
 | `State` shape | Medium | defaults in `initial()`; test handoff from the previous version |
-| Idle timer, ext wait, retry intervals | Low | relay tests |
+| Proxy exit clock, ext wait, retry intervals | Low | relay tests |
+| Idle switch-off, current-browser rules | Medium | unit tests (`connection.test.ts`), relay tests; it decides how long grants live |
 
 ## Dead service worker
 

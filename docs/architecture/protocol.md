@@ -7,7 +7,7 @@ Three parties:
 
 - **CLI** (`bvl …`) — thin client. Sends raw argv, prints what comes back.
 - **Proxy** (`bvl proxy`, same binary) — stateless relay on `127.0.0.1`. Auto-started by the CLI,
-  exits after an idle period.
+  exits after 60 s with no browser, CLI or request.
 - **Extension** — the source of truth. Parses argv, runs commands, owns all state, formats output.
 
 All messages are JSON text frames over one WebSocket endpoint: `ws://127.0.0.1:<port>/`
@@ -60,12 +60,21 @@ Any message other than `auth` before authentication → close.
 
 ## Extension connection
 
-- Only one extension connection is active. A newly authenticated `ext` replaces the old one
-  (the old socket is closed).
-- `info` in the ext auth message: `{"browser": "Google Chrome 157", "extVersion": "0.1.0", "managed": true}`
-  (`managed` = `pairing.json` was found, so the extension runs from the folder `bvl` manages).
+- Several extensions (browsers or profiles) can be connected at once, keyed by `browserId`. A newly
+  authenticated `ext` with an id that is already connected replaces that connection (the same browser
+  reconnecting; the old socket is closed); a new id is added. An extension without `browserId` (older
+  builds) gets a per-connection id `conn-N`.
+- `info` in the ext auth message: `{"browser": "Google Chrome 157", "extVersion": "0.1.0", "managed": true, "browserId": "a3f9"}`
+  (`managed` = `pairing.json` was found, so the extension runs from the folder `bvl` manages;
+  `browserId` = 4 hex characters the extension generated once and keeps in `chrome.storage.local`).
+- **Current browser** (proxy memory only). The first browser to connect when there is none becomes
+  current; later ones never take over by connecting. When the current one closes its connection
+  cleanly (switched off), the earliest-connected remaining browser becomes current. When it is lost
+  (`unresponsive` / `vanished`, below) it stays current for `BVL_EXT_WAKE_MS` and requests wait for
+  it; only then does the next one take over. `select` (below) sets it.
 - The extension sends `{"t":"ping"}` every ~20 s to keep its service worker alive. They do **not** count as
-  activity for the idle timer. The extension sends one only after an extension API call (`getPlatformInfo`) has
+  activity.
+- Liveness, the silence limit, a recorded loss and `update` all apply per browser. The extension sends one only after an extension API call (`getPlatformInfo`) has
   returned.
 - **Liveness.** A browser keeps the socket of a dead service worker open, so an open socket proves nothing.
   After a controlled tab is closed Chrome can leave the worker *wedged*: JavaScript, timers and the socket still
@@ -81,8 +90,7 @@ Any message other than `auth` before authentication → close.
     therefore get a healthy connection dropped and fail the command that was in flight on it; commands avoid
     long synchronous work. The CLI's own version-check `status` and `setup`'s `ext_info` (update decision)
     carry `"probe":false` and skip the probe; their `ext` can therefore show a dead worker.
-  - No answer: the proxy drops the connection (`bye` with reason `restart`, which a slow but live worker
-    answers by reconnecting instead of switching itself off; a dead one never reads it), fails its pending
+  - No answer: the proxy drops the connection (a slow but live worker simply reconnects), fails its pending
     requests with "browser extension disconnected" and records the loss (`unresponsive`). Exception: for a
     `status` while a request is in flight the proxy does not drop (that would fail the request), it only
     reports the extension as not connected.
@@ -91,24 +99,24 @@ Any message other than `auth` before authentication → close.
   - A connection that ends with close code 1001 or with no close frame is recorded as a loss too (`vanished`).
     The same happens when the browser quits or the extension is disabled, reloaded or removed, so a recorded
     loss does not prove the switch is on; the messages say to ask the user to switch it on in that case. One the
-    extension closes itself (no code) is a switch-off, not a loss, and clears a recorded one.
+    extension closes itself (no code) is a switch-off, not a loss, and clears a recorded one for that browser.
   - A replacement connection that arrives while a probe waits is never dropped by that probe.
   - An extension whose `extVersion` differs from the bundled one (dev build, update in progress; without an embedded extension, from the bvl version) may predate `ping`: it is never probed (so never dropped for silence on a probe), only by the silence limit.
   A recorded loss is cleared when an extension connects and forgotten `BVL_EXT_WAKE_MS` (default 65 s) after it
   happened.
-- A `req` that finds no extension waits `BVL_EXT_WAIT_MS` (default 10 s) for one. While a loss is recorded it
+- A `req` that finds no extension (or not the one it names) waits `BVL_EXT_WAIT_MS` (default 10 s) for one. While a loss is recorded it
   waits until `BVL_EXT_WAKE_MS` after the loss instead, if that is later, and sends the CLI an `event`
   ("browser extension stopped responding; waiting for it to restart (up to N s) …"). A dead worker is wedged
   for up to ~30 s before Chrome ends it, then starts again on the next browser event or its 30 s alarm, and
   reconnects. If it does not come back the `res` says the worker stopped responding (`not_connected`). These
   waits, and the probe, come on top of the command's own `--timeout`. A loss older than `BVL_EXT_WAKE_MS` is
   ignored: the usual "not connected / switch it on" answer.
-- Before it exits, the proxy sends the extension `{"t":"bye","reason":"idle"|"stop"|"restart"}` and
-  closes the connection: `idle` on idle expiry, otherwise the `shutdown` reason. It waits up to 1 s
-  for this to be written. The extension acts on `bye` only after `welcome`. Any authenticated
-  connection that ends without `bye` `restart` switches the extension off (see
-  [runtime.md](runtime.md#the-onoff-switch)), so `bye` is best effort: a crashed proxy sends none
-  and the extension still switches off.
+- The proxy never tells an extension to switch off, and the end of a connection never switches it
+  off: a switched-on extension just retries every second (see [runtime.md](runtime.md#the-onoff-switch)).
+  On exit the proxy closes the extension connections without a message.
+- **Exit.** The proxy exits after `BVL_EXIT_AFTER_MS` (default 60 s) of continuous quiet: no
+  extension connected, no CLI connection open, no request pending, no loss inside its wake window.
+  Any of these resets the countdown.
 
 ### Updates
 
@@ -136,8 +144,10 @@ An extension of another version is not liveness-probed (it may not know `ping`),
 After `welcome`, the CLI sends exactly one message and waits:
 
 - `{"t":"req","req":{...}}` — run a command in the browser.
-- `{"t":"status"}` → proxy replies `{"t":"status","proxy":{"version":"…","pid":123,"port":47823,"idleTimeoutSecs":600,"pending":0},"ext":null | {"browser":"…","extVersion":"…","managed":true}}` (`ext` is the extension's auth `info`; the proxy first checks the extension is alive, see Liveness, so `ext` is `null` for a dead worker). `extLost` is `null`, or `{"reason":"unresponsive"|"vanished","ageSecs":0,"waitSecs":65}` while the proxy has lost an extension (`waitSecs`: how much longer a request would wait for it). A `status` that finds a busy extension unresponsive does not drop it and records nothing: it reports `ext: null` with `waitSecs` 0. The CLI's `status`, help and `doctor` print "its background worker stopped responding, retry shortly" instead of "switch it on" when `extLost` is set. The CLI may send `{"t":"status","probe":false}` to skip the liveness check.
-- `{"t":"shutdown","reason":"restart"|"stop"}` (`reason` optional; missing or unknown = `stop`) → proxy fails all in-flight requests (each CLI gets a `res`, `exitCode` 1, "proxy is shutting down"), sends `cancel` for them to the extension, then `bye` with the reason, replies `{"t":"ok"}` and exits. The CLI sends `restart` when a new proxy follows at once (version restart, `pair`, `doctor --fix`) and `stop` for `bvl stop` and `unpair`. `pending` in `status` is the number of in-flight requests.
+- `{"t":"status"}` → proxy replies `{"t":"status","proxy":{"version":"…","pid":123,"port":47823,"pending":0},"ext":null | {"browser":"…","extVersion":"…","managed":true,"browserId":"a3f9"},"exts":[…]}` (`ext` is the current browser's auth `info`; `exts` lists every browser as in `browsers` below; the proxy first checks the extension is alive, see Liveness, so `ext` is `null` for a dead worker). `extLost` is `null`, or `{"reason":"unresponsive"|"vanished","ageSecs":0,"waitSecs":65}` while the proxy has lost an extension (`waitSecs`: how much longer a request would wait for it). A `status` that finds a busy extension unresponsive does not drop it and records nothing: it reports `ext: null` with `waitSecs` 0. The CLI's `status`, help and `doctor` print "its background worker stopped responding, retry shortly" instead of "switch it on" when `extLost` is set. The CLI may send `{"t":"status","probe":false}` to skip the liveness check.
+- `{"t":"shutdown"}` → proxy fails all in-flight requests (each CLI gets a `res`, `exitCode` 1, "proxy is shutting down"), sends `cancel` for them to their extensions, closes the extension connections, replies `{"t":"ok"}` and exits. Extensions stay switched on and reconnect to the next proxy. Used by `bvl stop`, `unpair`, `pair`, `doctor --fix` and the version restart. `pending` in `status` is the number of in-flight requests.
+- `{"t":"browsers"}` → `{"t":"browsers","browsers":[{"id":"a3f9","browser":"Google Chrome 131","extVersion":"…","managed":true,"current":true,"lost"?:{"reason","ageSecs","waitSecs"}}]}`, every browser probed (see Liveness) in connect order. A current browser that is lost (or unanswered while busy, `waitSecs` 0) stays in the list with `lost`.
+- `{"t":"select","browser":"<id or name prefix>"}` → `{"t":"ok","browser":{…entry…}}`, making that browser current, or `{"t":"error","error":"…","code":"bad_args"}` when nothing or more than one browser matches. Matching (also for `req.browser`): an exact id, else a unique case-insensitive prefix of the browser name.
 
 `req` object (opaque to the proxy):
 
@@ -149,14 +159,20 @@ After `welcome`, the CLI sends exactly one message and waits:
   "sep": "/",                          // path separator ("\\" on Windows)
   "platform": "linux",                 // linux | macos | windows
   "session": "default",                // from env BVL_SESSION, else "default"
+  "browser": "a3f9",                   // optional: from `--browser <v>` (removed from argv) or env BVL_BROWSER
   "stdin": "…"                         // only when argv contains "--stdin": all of stdin as UTF-8
 }
 ```
 
 Proxy behaviour for `req`:
-1. Probe the extension (see Liveness). If none is connected, wait up to 10 s for one (longer after a recorded loss, see above); if none, reply with a `res` whose
+1. Pick the browser: the one `req.browser` names (an ambiguous name fails with `bad_args`), else the
+   current one. The proxy removes `browser` before forwarding, so the extension never sees it.
+   Probe it (see Liveness). If it is not connected, wait up to 10 s for it (longer after a recorded loss, see above); if none, reply with a `res` whose
    `stderr` explains that the browser extension is not connected, that it is probably switched off,
-   and that the agent should ask the user to switch it on in the popup (`exitCode` 1).
+   and that the agent should ask the user to switch it on in the popup (`exitCode` 1). A named browser
+   that never comes adds the list of connected ones.
+   While more than one browser is connected, the first `req` after the set of connected browsers
+   changes gets an `event`: `note: 2 browsers connected, using <browser> (<id>); see bvl browser list`.
 2. Assign a unique numeric `id`, forward `{"t":"req","id":<id>,"req":{...}}` to the extension.
 3. Forward extension messages with that id back to the CLI **without the id**:
    - `{"t":"event","id":<id>,"stderr":"text"}` → `{"t":"event","stderr":"text"}` (progress, e.g. "waiting for approval…"; CLI prints to stderr immediately)
@@ -164,9 +180,6 @@ Proxy behaviour for `req`:
 4. If the extension disconnects before answering → `res` with `stderr` "browser extension disconnected", `exitCode` 1.
 5. Whenever the request ends without a final `res` from the extension (CLI disconnects, a write to the CLI fails) → send `{"t":"cancel","id":<id>}` to the extension and forget it.
 
-Each `req` counts as activity for the idle timer (default 600 s, `BVL_IDLE_TIMEOUT` seconds or
-`bvl proxy --idle-timeout <secs>`; `0` disables). The idle timer is not reset while a request is in
-flight. On idle expiry the proxy exits.
 
 `res` object (produced by the extension; the CLI just executes it):
 
@@ -194,8 +207,11 @@ The CLI creates parent directories for `files[].path` as needed.
 
 Handled by the CLI itself (never forwarded): `setup [--browser B] [--open] [--no-wait]`,
 `skills [list | get <name> [--full] [--ref R] | path [name] | install [--dir D]]`,
-`pair <secret> [--port N]`, `unpair`, `status`, `doctor [--json] [--quick] [--fix]`, `proxy [--idle-timeout S] [--port N]`
-(foreground relay), `stop`, `version`/`--version`.
+`pair <secret> [--port N]`, `unpair`, `status`, `doctor [--json] [--quick] [--fix]`, `proxy [--port N]`
+(foreground relay), `stop`, `version`/`--version`, `browser [list] [--json]` (the `browsers`
+message), `browser switch <id|name-prefix> [--json]` (the `select` message).
+The CLI removes `--browser <v>` / `--browser=<v>` from any other command's argv (not from `setup`,
+where it names the browser to open) and sends it as `req.browser`; the flag wins over `BVL_BROWSER`.
 `bvl status` (text and `--json`) starts the proxy if needed and repeats the `status` message for up
 to 2.5 s while `ext` is `null`, so an extension still reconnecting to a fresh proxy is reported.
 Everything else is forwarded as a `req`.

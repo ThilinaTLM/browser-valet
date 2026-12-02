@@ -1,7 +1,8 @@
-// The on/off switch: the user's emergency stop, also flipped off automatically when bvl goes away.
+// The on/off switch: the user's emergency stop, also flipped off by the idle timeout (idle.ts).
 // See security.md ("Tab consent and grants") and runtime.md.
 
 import type { OffReason } from '../shared';
+import { scheduleIdle } from './idle';
 import { save, settings, state, updateSettings } from './state';
 import { clearControl, decide, refreshGlobalBadge, revoke } from './tabs';
 
@@ -41,9 +42,15 @@ export async function refreshIcon(): Promise<void> {
  */
 export async function setEnabled(enabled: boolean, reason?: OffReason): Promise<void> {
   await updateSettings({ enabled });
-  if (enabled) delete state.conn.offReason;
-  else if (reason) state.conn.offReason = reason;
+  if (enabled) {
+    delete state.conn.offReason;
+    state.conn.lastUse = Date.now();
+  } else {
+    delete state.conn.lastUse;
+    if (reason) state.conn.offReason = reason;
+  }
   if (!enabled) await revokeAll();
   save();
+  scheduleIdle();
   await refreshIcon();
 }

@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, inject, it } from 'vitest';
-import { bvl, bvlWith, popupView, setSwitch, useBrowser, waitForExtension } from './harness';
+import { bvl, popupView, setSwitch, useBrowser, waitForExtension } from './harness';
 
 useBrowser();
 
@@ -14,27 +14,25 @@ afterAll(async () => {
 });
 
 describe('on/off switch', () => {
-  it('bvl stop switches the extension off, and agents are told to ask the user', async () => {
+  it('bvl stop does not switch the extension off: it stays on and reconnects to the next proxy', async () => {
     await waitForExtension();
     expect((await bvl('stop')).stdout).toContain('Proxy stopped');
 
-    await expect.poll(async () => (await popupView()).checked, { timeout: 10_000 }).toBe(false);
+    // The switch is the extension's own: it stays on and retries every second.
     const view = await popupView();
-    expect(view.status).toBe('Off');
-    expect(view.text).toContain('bvl was stopped');
+    expect(view.checked).toBe(true);
+    expect(view.text).not.toContain('Switched off');
 
-    // A new proxy starts, but the extension stays off. The proxy reads BVL_EXT_WAIT_MS when it
-    // starts, so set it on the command that starts it (otherwise `get title` waits the full 10 s).
-    const status = await bvlWith({ BVL_EXT_WAIT_MS: '1500' }, 'status');
-    expect(status.stdout).toContain('extension: not connected');
-    expect(status.stdout).toContain('switch it on');
-    const cmd = await bvlWith({ BVL_EXT_WAIT_MS: '1500' }, 'get', 'title');
-    expect(cmd.code).toBe(1);
-    expect(cmd.stderr).toContain('switch it on');
-
-    await setSwitch(true);
+    // Any bvl command starts a new proxy; the extension connects to it by itself.
     await waitForExtension();
-    expect((await popupView()).text).not.toContain('Switched off');
+    expect((await popupView()).checked).toBe(true);
+    expect((await bvl('get', 'title')).code).toBe(0);
+  });
+
+  it('shows the browser id and the idle limit while on', async () => {
+    const view = await popupView();
+    expect(view.text).toMatch(/Switches off after 10 min without bvl use/);
+    expect(view.text).toMatch(/browser id [0-9a-f]{4}/);
   });
 
   it('re-pairing restarts the proxy and keeps the extension on', async () => {

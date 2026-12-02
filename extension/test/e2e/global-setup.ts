@@ -175,7 +175,6 @@ export default async function setup(project: TestProject): Promise<() => Promise
     BVL_CONFIG_DIR: configDir,
     BVL_DATA_DIR: dataDir,
     BVL_PORT: String(port),
-    BVL_IDLE_TIMEOUT: '0',
     BVL_SESSION: 'e2e',
   };
   delete env.BVL_EXT_WAIT_MS;

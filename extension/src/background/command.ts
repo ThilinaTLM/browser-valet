@@ -53,6 +53,11 @@ export const GLOBAL_FLAGS: Flag[] = [
   { name: 'json', type: 'bool', desc: 'Machine-readable output: {success, data, error}' },
   { name: 'session', type: 'string', desc: 'Session name (default: $BVL_SESSION or "default")' },
   {
+    name: 'browser',
+    type: 'string',
+    desc: 'Browser to use when several are connected (see bvl browser list); also $BVL_BROWSER',
+  },
+  {
     name: 'timeout',
     type: 'string',
     desc: 'Timeout in ms for waits and navigation (default 25000)',

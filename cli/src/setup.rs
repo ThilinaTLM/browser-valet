@@ -160,8 +160,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         if copied { "  (copied to clipboard)" } else { "" }
     );
     println!("  5. Click the Browser Valet icon in the toolbar and switch it on (it is off by default)");
-    println!("\nThe extension switches itself off when bvl stops, after bvl has been idle, and when the browser");
-    println!("restarts. Switch it on again whenever you want an agent to use this browser.");
+    println!("\nThe extension switches itself off after a while without bvl use (5 to 60 minutes, set in its");
+    println!("popup, 10 by default) and when the browser restarts. Switch it on again whenever you want an");
+    println!("agent to use this browser.");
 
     if !args.iter().any(|a| a == "--no-wait") {
         println!("\nWaiting for the extension to connect (Ctrl-C to stop)…");
