@@ -1,5 +1,5 @@
-// The on/off switch follows bvl: stopping bvl switches the extension off until the user switches it
-// on again; an announced restart (re-pairing) keeps it on. Every test leaves the extension on.
+// The on/off switch belongs to the extension: stopping or restarting bvl leaves it on and it
+// reconnects to the next proxy. Every test leaves the extension on.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -26,7 +26,10 @@ describe('on/off switch', () => {
     // Any bvl command starts a new proxy; the extension connects to it by itself.
     await waitForExtension();
     expect((await popupView()).checked).toBe(true);
-    expect((await bvl('get', 'title')).code).toBe(0);
+    // A real round trip through the new proxy (listing tabs needs no tab of its own).
+    const r = await bvl('tab');
+    expect(r.stderr).not.toContain('not connected');
+    expect(r.code).toBe(0);
   });
 
   it('shows the browser id and the idle limit while on', async () => {
