@@ -1514,56 +1514,63 @@ fn browsers_and_select_messages() {
     assert_eq!(current(&p), "a3f9");
 }
 
-fn exiting(ms: &str) -> Proxy {
-    start_env(&[], &[("BVL_EXIT_AFTER_MS", ms)])
+/// Quiet time for the exit tests. It must outlast a slow CI runner's proxy start plus the test's first
+/// connection (Windows runners took over 400 ms), or the proxy is gone before the test reaches it.
+const QUIET_MS: &str = "1500";
+/// Longer than `QUIET_MS`: how long a test keeps the proxy busy before checking it is still up.
+const BUSY: Duration = Duration::from_millis(2500);
+
+fn exiting() -> Proxy {
+    start_env(&[], &[("BVL_EXIT_AFTER_MS", QUIET_MS)])
 }
 
 #[test]
 fn proxy_exits_after_quiet() {
-    let mut p = exiting("600");
-    assert!(wait_exit(&mut p, 5));
+    let mut p = exiting();
+    assert!(wait_exit(&mut p, 8));
 }
 
 #[test]
 fn proxy_stays_while_an_extension_is_connected() {
-    let mut p = exiting("500");
+    let mut p = exiting();
     let mut e = ext(&p);
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(BUSY);
     assert!(p.child.try_wait().unwrap().is_none());
     e.close(None).ok();
     e.flush().ok();
-    assert!(wait_exit(&mut p, 5));
+    assert!(wait_exit(&mut p, 8));
 }
 
 #[test]
 fn proxy_stays_while_a_cli_connection_is_open() {
-    let mut p = exiting("500");
+    let mut p = exiting();
     let c = cli(&p);
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(BUSY);
     assert!(p.child.try_wait().unwrap().is_none());
     drop(c);
-    assert!(wait_exit(&mut p, 5));
+    assert!(wait_exit(&mut p, 8));
 }
 
 #[test]
 fn proxy_stays_through_a_loss_window() {
-    let mut p = start_env(&[], &[("BVL_EXIT_AFTER_MS", "400"), ("BVL_EXT_WAKE_MS", "1500")]);
+    // Quiet time < BUSY < wake window: only the recorded loss can keep it up at the check.
+    let mut p = start_env(&[], &[("BVL_EXIT_AFTER_MS", QUIET_MS), ("BVL_EXT_WAKE_MS", "5000")]);
     let e = ext(&p);
     e.get_ref().shutdown(std::net::Shutdown::Both).ok();
     drop(e);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(BUSY);
     assert!(p.child.try_wait().unwrap().is_none(), "exited inside the wake window");
-    assert!(wait_exit(&mut p, 5));
+    assert!(wait_exit(&mut p, 10));
 }
 
 #[test]
 fn proxy_stays_while_a_request_is_pending() {
-    let mut p = exiting("500");
+    let mut p = exiting();
     let mut e = ext(&p);
     let mut c = cli(&p);
     send(&mut c, json!({"t":"req","req":{}}));
     let r = recv(&mut e);
-    std::thread::sleep(Duration::from_millis(1200));
+    std::thread::sleep(BUSY);
     assert!(p.child.try_wait().unwrap().is_none());
     send(&mut e, json!({"t":"res","id":r["id"],"res":{"exitCode":0,"stdout":""}}));
     assert_eq!(recv(&mut c)["t"], "res");
