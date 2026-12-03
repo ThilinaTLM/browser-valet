@@ -4,7 +4,7 @@ use crate::{log, mac, nonce, verify, VERSION};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,24 +27,25 @@ const EXT_SILENT_MS: u64 = 50_000;
 const PROBE_MS: u64 = 2_500;
 /// A dead worker is gone for up to ~30 s before Chrome stops it, then waits for the next 30 s alarm.
 const WAKE_WAIT_MS: u64 = 65_000;
+/// The proxy exits after this long with no browser, no CLI connection, no request and no loss to wait for.
+const EXIT_AFTER_MS: u64 = 60_000;
 
 /// Shown to the agent when no extension is connected. The usual cause is the switch being off.
-pub const NOT_CONNECTED: &str =
-    "browser extension is not connected. It is switched off by default, and switches itself off \
-when bvl stops or has been idle, and when the browser restarts. Ask the user to click the Browser Valet icon in their \
-browser and switch it on, then retry. If it was never installed, the user runs `bvl setup` first.";
+pub const NOT_CONNECTED: &str = "browser extension is not connected. It is switched off by default, and switches itself off after a while without bvl use and when the browser restarts. Ask the user to click the Browser Valet icon in their browser and switch it on, then retry. If it was never installed, the user runs `bvl setup` first.";
 
 /// Shown when the extension stopped answering and did not come back in time.
 pub const WORKER_DEAD: &str = "browser extension stopped responding and did not restart in time. Its background worker was \
 terminated by the browser (this happens when a controlled tab is closed). Opening the Browser Valet popup or any browser \
-activity wakes it; then retry. If the browser was restarted, or the extension was disabled or reloaded, ask the user to \
-click the Browser Valet icon and switch it on.";
+activity wakes it; then retry. If the browser was restarted, the extension was disabled or reloaded, or it switched itself \
+off after a while without bvl use, ask the user to click the Browser Valet icon and switch it on.";
 
-/// Why the proxy lost the extension while it was (probably) still switched on.
+/// Why the proxy lost a browser while it was (probably) still switched on.
 struct Lost {
     at: Instant,
     /// `unresponsive` (no answer to a ping / silent too long) or `vanished` (connection ended without a close frame).
     reason: &'static str,
+    /// What the browser announced, to list it and to match `--browser` while we wait for it.
+    info: Value,
 }
 
 /// An in-flight request: which ext connection owns it, how to reach that ext, how to reach the CLI.
@@ -54,6 +55,8 @@ struct Pending {
     out: mpsc::UnboundedSender<Value>,
 }
 struct Ext {
+    /// The browser id (`browserId` of the auth info; a per-connection id for extensions that send none).
+    id: String,
     conn: u64,
     tx: mpsc::UnboundedSender<String>,
     info: Value,
@@ -62,21 +65,104 @@ struct Ext {
     alive: Instant,
 }
 struct State {
-    ext: Option<Ext>,
+    /// Connected browsers, in the order they connected.
+    exts: Vec<Ext>,
+    /// The browser requests go to unless they name one. Stays set while that browser is lost (wake window).
+    current: Option<String>,
+    /// Browsers lost without being switched off, by id (cleared when one connects, dropped after `wake`).
+    lost: HashMap<String, Lost>,
+    wake: Duration,
+    /// The set of connected browsers changed since the last request (which then may carry a hint).
+    changed: bool,
     pending: HashMap<u64, Pending>,
     /// `request` calls still running (they must flush their final message before the proxy exits).
     active: usize,
-    /// Extension connection loops still running (they must flush `bye` before the proxy exits).
-    exts: usize,
+    /// Extension connection loops still running (they must flush their close before the proxy exits).
+    loops: usize,
+    /// Open authenticated CLI connections.
+    clis: usize,
     next: u64,
-    last: Instant,
-    /// The extension was lost without being switched off (cleared when one connects, ignored after `wake_wait`).
-    lost: Option<Lost>,
+    /// The last moment the proxy was not quiet (see `BVL_EXIT_AFTER_MS`).
+    busy_at: Instant,
+}
+impl State {
+    fn lost_live(&self, id: &str) -> bool {
+        self.lost.get(id).is_some_and(|l| l.at.elapsed() < self.wake)
+    }
+    /// Forget expired losses and keep `current` valid: the first connected browser when there is none,
+    /// the earliest-connected remaining one when the current one is gone for good (closed, or lost for
+    /// longer than the wake window). A lost current browser keeps its slot until then.
+    fn settle(&mut self) {
+        let wake = self.wake;
+        self.lost.retain(|_, l| l.at.elapsed() < wake);
+        let keep = self
+            .current
+            .as_ref()
+            .is_some_and(|c| self.exts.iter().any(|e| &e.id == c) || self.lost.contains_key(c));
+        if !keep {
+            self.current = self.exts.first().map(|e| e.id.clone());
+        }
+    }
+    fn entry(&self, info: &Value, id: &str) -> Value {
+        json!({
+            "id": id,
+            "browser": info["browser"].as_str().unwrap_or("unknown browser"),
+            "extVersion": info["extVersion"],
+            "managed": info["managed"] == true,
+            "current": self.current.as_deref() == Some(id),
+        })
+    }
+    fn describe(&self) -> String {
+        self.exts
+            .iter()
+            .map(|e| format!("{} {}", e.id, e.info["browser"].as_str().unwrap_or("unknown browser")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    /// Connected browsers matching `q`: the one with that id, else those whose name starts with it.
+    fn find(&self, q: &str) -> Vec<usize> {
+        let name = |i: &Value| i["browser"].as_str().unwrap_or("").to_lowercase();
+        let exact: Vec<usize> = (0..self.exts.len())
+            .filter(|&i| self.exts[i].id.eq_ignore_ascii_case(q))
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let q = q.to_lowercase();
+        (0..self.exts.len())
+            .filter(|&i| name(&self.exts[i].info).starts_with(&q))
+            .collect()
+    }
+    /// The connected browser for `q`, or why there is none (for `select` and ambiguous `--browser`).
+    fn pick(&self, q: &str) -> Result<usize, String> {
+        match self.find(q).as_slice() {
+            [i] => Ok(*i),
+            [] if self.exts.is_empty() => Err("no browser is connected".into()),
+            [] => Err(format!(
+                "no connected browser matches '{q}' (connected: {})",
+                self.describe()
+            )),
+            _ => Err(format!(
+                "'{q}' matches several browsers ({}); use the id",
+                self.describe()
+            )),
+        }
+    }
+    /// A lost browser that `q` names (waiting for it makes sense).
+    fn lost_matches(&self, q: &str) -> bool {
+        let q = q.to_lowercase();
+        self.lost.iter().any(|(id, l)| {
+            l.at.elapsed() < self.wake
+                && (id.eq_ignore_ascii_case(&q)
+                    || l.info["browser"].as_str().unwrap_or("").to_lowercase().starts_with(&q))
+        })
+    }
 }
 struct Shared {
     secret: String,
     port: u16,
-    idle: u64,
+    /// `BVL_EXIT_AFTER_MS`: how long the proxy stays up with nothing to do.
+    exit_after: Duration,
     ext_wait: Duration,
     /// How long a request waits for an extension whose worker died to restart.
     wake_wait: Duration,
@@ -89,26 +175,31 @@ struct Shared {
     alive: Notify,
 }
 
-pub fn run(secret: String, port: u16, idle: u64) -> Result<()> {
+pub fn run(secret: String, port: u16) -> Result<()> {
     let ms = |var: &str, default: u64| {
         Duration::from_millis(std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
     };
+    let wake = ms("BVL_EXT_WAKE_MS", WAKE_WAIT_MS);
     let sh = Arc::new(Shared {
         secret,
         port,
-        idle,
+        exit_after: ms("BVL_EXIT_AFTER_MS", EXIT_AFTER_MS),
         ext_wait: ms("BVL_EXT_WAIT_MS", 10_000),
-        wake_wait: ms("BVL_EXT_WAKE_MS", WAKE_WAIT_MS),
+        wake_wait: wake,
         probe_wait: ms("BVL_EXT_PROBE_MS", PROBE_MS),
         silent: ms("BVL_EXT_SILENT_MS", EXT_SILENT_MS),
         st: Mutex::new(State {
-            ext: None,
+            exts: vec![],
+            current: None,
+            lost: HashMap::new(),
+            wake,
+            changed: false,
             pending: HashMap::new(),
             active: 0,
-            exts: 0,
+            loops: 0,
+            clis: 0,
             next: 1,
-            last: Instant::now(),
-            lost: None,
+            busy_at: Instant::now(),
         }),
         stop: Notify::new(),
         alive: Notify::new(),
@@ -124,8 +215,9 @@ async fn serve_all(sh: Arc<Shared>) -> Result<()> {
         .await
         .with_context(|| format!("bind 127.0.0.1:{}", sh.port))?;
     log(&format!(
-        "proxy {VERSION} listening on 127.0.0.1:{} (idle timeout {}s)",
-        sh.port, sh.idle
+        "proxy {VERSION} listening on 127.0.0.1:{} (exits after {} s without browsers or clients)",
+        sh.port,
+        sh.exit_after.as_secs()
     ));
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -142,18 +234,8 @@ async fn serve_all(sh: Arc<Shared>) -> Result<()> {
                 return Ok(());
             }
             _ = tick.tick() => {
-                tick_ext(&sh);
-                if sh.idle == 0 { continue; }
-                let idle = {
-                    let mut st = sh.st.lock().unwrap();
-                    let idle = st.pending.is_empty() && st.last.elapsed() >= Duration::from_secs(sh.idle);
-                    if idle {
-                        bye(&mut st, "idle");
-                    }
-                    idle
-                };
-                if idle {
-                    log("idle timeout, exiting");
+                if tick_proxy(&sh) {
+                    log("quiet for too long, exiting");
                     flush(&sh).await;
                     return Ok(());
                 }
@@ -162,35 +244,46 @@ async fn serve_all(sh: Arc<Shared>) -> Result<()> {
     }
 }
 
-/// Once a tick: drop an extension that has not sent a `ping`/`pong` for `silent`, forget an expired `lost`.
-fn tick_ext(sh: &Shared) {
+/// Once a tick: drop browsers that have not sent a `ping`/`pong` for `silent`, forget expired losses (which
+/// may hand `current` over). True when the proxy has been quiet long enough to exit: no browser, no CLI
+/// connection, no request, no loss inside its wake window, for `exit_after`.
+fn tick_proxy(sh: &Shared) -> bool {
     let mut st = sh.st.lock().unwrap();
-    if st.lost.as_ref().is_some_and(|l| l.at.elapsed() >= sh.wake_wait) {
-        st.lost = None;
-    }
-    let silent = st
-        .ext
-        .as_ref()
+    let silent: Vec<u64> = st
+        .exts
+        .iter()
         .filter(|e| e.alive.elapsed() >= sh.silent)
-        .map(|e| e.conn);
-    if let Some(conn) = silent {
+        .map(|e| e.conn)
+        .collect();
+    for conn in silent {
         drop_conn(&mut st, conn, "unresponsive");
     }
+    st.settle();
+    let quiet = st.exts.is_empty() && st.clis == 0 && st.pending.is_empty() && st.active == 0 && st.lost.is_empty();
+    if !quiet {
+        st.busy_at = Instant::now();
+    }
+    quiet && st.busy_at.elapsed() >= sh.exit_after
 }
 
-/// Drop extension connection `conn` (if it is still the current one): its pending requests fail (the
-/// connection loop ends) and `lost` records why. The `bye restart` is for a worker that is alive but slow: it
-/// reconnects instead of switching itself off; a dead one never reads it.
+/// Drop extension connection `conn`: it leaves the list (its connection loop ends and its pending requests
+/// fail) and the loss is recorded, so its browser keeps its slot (and is waited for) for the wake window.
 fn drop_conn(st: &mut State, conn: u64, reason: &'static str) {
-    if st.ext.as_ref().is_some_and(|e| e.conn == conn) {
-        bye(st, "restart");
-        st.lost = Some(Lost {
-            at: Instant::now(),
-            reason,
-        });
+    if let Some(i) = st.exts.iter().position(|e| e.conn == conn) {
+        let e = st.exts.remove(i);
         log(&format!(
-            "extension stopped answering ({reason}), dropped its connection"
+            "browser {} stopped answering ({reason}), dropped its connection",
+            e.id
         ));
+        st.lost.insert(
+            e.id,
+            Lost {
+                at: Instant::now(),
+                reason,
+                info: e.info,
+            },
+        );
+        st.changed = true;
     }
 }
 
@@ -201,20 +294,22 @@ fn probeable(info: &Value) -> bool {
     info["extVersion"].as_str() == Some(EMBEDDED_EXT_VERSION.unwrap_or(VERSION))
 }
 
-/// Check the extension connection is live: it must answer a `ping` (which it does only after an extension
+/// Check one extension connection is live: it must answer a `ping` (which it does only after an extension
 /// API call returned). True when it did, or when there is nothing to check. False when it did not: the
 /// connection is then dropped, unless it has a request in flight and `drop_busy` is false (`status` stays
 /// truthful without failing that request). Waits `BVL_EXT_PROBE_MS` (a `req` probe, which drops, waits four times as long while the extension has a request in flight, as a busy worker may be slow; `status` never waits longer, so it stays within the CLI's own 10 s read timeout).
-async fn probe_ext(sh: &Shared, drop_busy: bool) -> bool {
+async fn probe_one(sh: &Shared, conn: u64, drop_busy: bool) -> bool {
     let sent = Instant::now();
-    let (conn, busy) = {
+    let busy = {
         let st = sh.st.lock().unwrap();
-        let Some(e) = st.ext.as_ref() else { return true };
+        let Some(e) = st.exts.iter().find(|e| e.conn == conn) else {
+            return true;
+        };
         if sh.probe_wait.is_zero() || !probeable(&e.info) {
             return true;
         }
         e.tx.send(json!({"t":"ping"}).to_string()).ok();
-        (e.conn, st.pending.values().any(|p| p.owner == e.conn))
+        st.pending.values().any(|p| p.owner == conn)
     };
     let deadline = tokio::time::Instant::now()
         + if busy && drop_busy {
@@ -227,16 +322,20 @@ async fn probe_ext(sh: &Shared, drop_busy: bool) -> bool {
         let n = sh.alive.notified();
         tokio::pin!(n);
         n.as_mut().enable();
-        match sh.st.lock().unwrap().ext.as_ref() {
-            Some(e) if e.conn == conn && e.alive <= sent => {}
-            _ => return true, // answered, or gone / replaced by a newer connection (not ours to drop)
+        let waiting = {
+            let st = sh.st.lock().unwrap();
+            // answered, or gone / replaced by a newer connection (not ours to drop)
+            st.exts.iter().any(|e| e.conn == conn && e.alive <= sent)
+        };
+        if !waiting {
+            return true;
         }
         if tokio::time::timeout_at(deadline, n).await.is_err() {
             break;
         }
     }
     let mut st = sh.st.lock().unwrap();
-    if st.ext.as_ref().is_none_or(|e| e.conn != conn) {
+    if !st.exts.iter().any(|e| e.conn == conn) {
         return true; // replaced or gone while we waited
     }
     if drop_busy || !busy {
@@ -245,22 +344,24 @@ async fn probe_ext(sh: &Shared, drop_busy: bool) -> bool {
     false
 }
 
-/// Tell the extension why the proxy is going away and close its connection. `restart` keeps the
-/// extension switched on; anything else (or no `bye` at all) switches it off.
-fn bye(st: &mut State, reason: &str) {
-    // Taking the entry drops its sender after the queued `bye`, which ends the connection loop.
-    if let Some(e) = st.ext.take() {
-        e.tx.send(json!({"t":"bye","reason":reason}).to_string()).ok();
-    }
+/// Probe every connected browser at once; the connections that did not answer.
+async fn probe_all(sh: &Shared) -> HashSet<u64> {
+    let conns: Vec<u64> = sh.st.lock().unwrap().exts.iter().map(|e| e.conn).collect();
+    let answers = futures_util::future::join_all(conns.iter().map(|&c| probe_one(sh, c, false))).await;
+    conns
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(c, ok)| (!ok).then_some(c))
+        .collect()
 }
 
 /// Before exiting: let in-flight requests write their failure `res` to their CLIs, and the
-/// extension connection write its `bye` (at most 1 s).
+/// extension connections write their close (at most 1 s).
 async fn flush(sh: &Shared) {
     for _ in 0..20 {
         {
             let st = sh.st.lock().unwrap();
-            if st.active == 0 && st.exts == 0 {
+            if st.active == 0 && st.loops == 0 {
                 break;
             }
         }
@@ -298,8 +399,11 @@ async fn next_json_noting(ws: &mut Ws, clean: &mut bool) -> Option<Value> {
     }
 }
 
+fn err_code(msg: &str, code: &str) -> Value {
+    json!({"t":"res","res":{"exitCode":1,"stdout":"","stderr":format!("{msg}\n"),"code":code}})
+}
 fn err_res(msg: &str) -> Value {
-    json!({"t":"res","res":{"exitCode":1,"stdout":"","stderr":format!("{msg}\n"),"code":"not_connected"}})
+    err_code(msg, "not_connected")
 }
 
 async fn conn(sh: Arc<Shared>, tcp: TcpStream) -> Result<()> {
@@ -389,25 +493,39 @@ fn pending_update(sh: &Shared, info: &Value) -> Option<&'static str> {
 
 async fn ext_conn(sh: &Shared, mut ws: Ws, info: Value, update: Option<&str>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let id = {
+    let (id, conn) = {
         let mut st = sh.st.lock().unwrap();
         st.next += 1;
-        let id = st.next;
-        // Replacing drops the old sender, which ends the old connection's loop.
+        let conn = st.next;
+        let id = match info["browserId"].as_str().filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => format!("conn-{conn}"), // an extension that predates browser ids
+        };
         if let Some(v) = update {
             tx.send(json!({"t":"update","version":v}).to_string()).ok();
         }
-        st.ext = Some(Ext {
-            conn: id,
+        // The same browser reconnecting replaces its old entry; dropping the old sender ends the old loop.
+        let old = st.exts.iter().position(|e| e.id == id);
+        if let Some(i) = old {
+            st.exts.remove(i);
+        } else {
+            st.changed = true;
+        }
+        st.exts.push(Ext {
+            id: id.clone(),
+            conn,
             tx,
             info,
             alive: Instant::now(),
         });
-        st.lost = None;
-        st.exts += 1;
-        id
+        st.lost.remove(&id);
+        st.loops += 1;
+        st.busy_at = Instant::now();
+        st.settle();
+        (id, conn)
     };
     sh.alive.notify_waiters(); // wakes a probe of the connection this one replaced
+    log(&format!("browser {id} connected"));
     let mut clean = false;
     loop {
         tokio::select! {
@@ -419,7 +537,7 @@ async fn ext_conn(sh: &Shared, mut ws: Ws, info: Value, update: Option<&str>) {
                 None => break,
                 Some(v) => {
                     if matches!(v["t"].as_str(), Some("ping" | "pong")) {
-                        if let Some(e) = sh.st.lock().unwrap().ext.as_mut().filter(|e| e.conn == id) {
+                        if let Some(e) = sh.st.lock().unwrap().exts.iter_mut().find(|e| e.conn == conn) {
                             e.alive = Instant::now();
                         }
                         sh.alive.notify_waiters();
@@ -432,19 +550,29 @@ async fn ext_conn(sh: &Shared, mut ws: Ws, info: Value, update: Option<&str>) {
     // A dead peer may never complete the close handshake.
     timeout(Duration::from_secs(1), ws.close(None)).await.ok();
     let mut st = sh.st.lock().unwrap();
-    st.exts -= 1;
-    if st.ext.as_ref().is_some_and(|e| e.conn == id) {
-        st.ext = None;
-        // A close the extension chose (switched off) leaves no loss behind; a torn-down connection does.
-        st.lost = (!clean).then(|| Lost {
-            at: Instant::now(),
-            reason: "vanished",
-        });
+    st.loops -= 1;
+    st.busy_at = Instant::now();
+    if let Some(i) = st.exts.iter().position(|e| e.conn == conn) {
+        let e = st.exts.remove(i);
+        st.changed = true;
+        // A close the extension chose (switched off) leaves no loss behind, and hands `current` over;
+        // a torn-down connection keeps its slot for the wake window.
+        if !clean {
+            st.lost.insert(
+                e.id,
+                Lost {
+                    at: Instant::now(),
+                    reason: "vanished",
+                    info: e.info,
+                },
+            );
+        }
+        st.settle();
     }
     let dead: Vec<u64> = st
         .pending
         .iter()
-        .filter(|(_, p)| p.owner == id)
+        .filter(|(_, p)| p.owner == conn)
         .map(|(k, _)| *k)
         .collect();
     for k in dead {
@@ -453,7 +581,7 @@ async fn ext_conn(sh: &Shared, mut ws: Ws, info: Value, update: Option<&str>) {
     }
     drop(st);
     sh.alive.notify_waiters(); // a probe of this connection need not wait out its timeout
-    log("ext disconnected");
+    log(&format!("browser {id} disconnected"));
 }
 
 /// Forward ext `event`/`res` messages to the waiting CLI, minus the id.
@@ -477,96 +605,234 @@ fn route(sh: &Shared, v: &Value) {
     }
 }
 
+fn lost_json(l: &Lost, wake: Duration) -> Value {
+    let age = l.at.elapsed();
+    json!({"reason":l.reason,"ageSecs":age.as_secs(),"waitSecs":wake.saturating_sub(age).as_secs()})
+}
+
+/// The browsers for `status` / `browsers`: every connected one, plus the current one while it is lost.
+/// `dead` are connected browsers that did not answer a probe (busy ones are not dropped).
+fn listing(st: &State, dead: &HashSet<u64>) -> Vec<Value> {
+    let mut v: Vec<Value> = st
+        .exts
+        .iter()
+        .map(|e| {
+            let mut x = st.entry(&e.info, &e.id);
+            if dead.contains(&e.conn) {
+                x["lost"] = json!({"reason":"unresponsive","ageSecs":0,"waitSecs":0});
+            }
+            x
+        })
+        .collect();
+    if let Some(c) = st.current.as_deref() {
+        if let (Some(l), false) = (
+            st.lost.get(c).filter(|_| st.lost_live(c)),
+            st.exts.iter().any(|e| e.id == c),
+        ) {
+            let mut x = st.entry(&l.info, c);
+            x["lost"] = lost_json(l, st.wake);
+            v.push(x);
+        }
+    }
+    v
+}
+
+/// Counts an open authenticated CLI connection (the proxy does not exit while one is open).
+struct CliGuard<'a>(&'a Shared);
+impl<'a> CliGuard<'a> {
+    fn new(sh: &'a Shared) -> Self {
+        let mut st = sh.st.lock().unwrap();
+        st.clis += 1;
+        st.busy_at = Instant::now();
+        CliGuard(sh)
+    }
+}
+impl Drop for CliGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.st.lock().unwrap();
+        st.clis -= 1;
+        st.busy_at = Instant::now();
+    }
+}
+
 async fn cli_conn(sh: &Shared, mut ws: Ws) -> Result<()> {
+    let _open = CliGuard::new(sh);
     let msg = timeout(Duration::from_secs(10), next_json(&mut ws))
         .await?
         .context("closed before request")?;
     match msg["t"].as_str() {
         Some("status") => {
             // `"probe": false`: the CLI's own version check, which must not wait for a ping.
-            let alive = msg["probe"] == false || probe_ext(sh, false).await;
+            let dead = if msg["probe"] == false {
+                HashSet::new()
+            } else {
+                probe_all(sh).await
+            };
             let v = {
-                let st = sh.st.lock().unwrap();
-                let ext = st
-                    .ext
-                    .as_ref()
-                    .filter(|_| alive)
+                let mut st = sh.st.lock().unwrap();
+                st.settle();
+                let cur = st.current.clone();
+                let cur_ext = cur.as_ref().and_then(|c| st.exts.iter().find(|e| &e.id == c));
+                let ext = cur_ext
+                    .filter(|e| !dead.contains(&e.conn))
                     .map_or(Value::Null, |e| e.info.clone());
-                let lost = st.lost.as_ref().filter(|l| l.at.elapsed() < sh.wake_wait);
                 // A recorded loss: requests wait `waitSecs` more for it. Unanswered but not dropped (busy):
                 // nothing is recorded and no request would wait (`waitSecs` 0).
-                let ext_lost = match (lost, alive) {
-                    (Some(l), _) => {
-                        let age = l.at.elapsed();
-                        json!({"reason":l.reason,"ageSecs":age.as_secs(),"waitSecs":sh.wake_wait.saturating_sub(age).as_secs()})
-                    }
-                    (None, false) => json!({"reason":"unresponsive","ageSecs":0,"waitSecs":0}),
+                let ext_lost = match (cur.as_deref(), cur_ext) {
+                    (Some(c), _) if st.lost_live(c) => lost_json(&st.lost[c], st.wake),
+                    (_, Some(e)) if dead.contains(&e.conn) => json!({"reason":"unresponsive","ageSecs":0,"waitSecs":0}),
                     _ => Value::Null,
                 };
-                let proxy = json!({"version":VERSION,"pid":std::process::id(),"port":sh.port,"idleTimeoutSecs":sh.idle,"pending":st.pending.len()});
-                json!({"t":"status","proxy":proxy,"ext":ext,"extLost":ext_lost})
+                let proxy =
+                    json!({"version":VERSION,"pid":std::process::id(),"port":sh.port,"pending":st.pending.len()});
+                json!({"t":"status","proxy":proxy,"ext":ext,"extLost":ext_lost,"exts":listing(&st, &dead)})
             };
             send(&mut ws, v).await
         }
-        Some("shutdown") => {
-            let reason = match msg["reason"].as_str() {
-                Some("restart") => "restart",
-                _ => "stop",
+        Some("browsers") => {
+            let dead = probe_all(sh).await;
+            let v = {
+                let mut st = sh.st.lock().unwrap();
+                st.settle();
+                listing(&st, &dead)
             };
-            // Fail every in-flight request (their CLIs get a `res`) and tell the extension to stop them.
+            send(&mut ws, json!({"t":"browsers","browsers":v})).await
+        }
+        Some("select") => {
+            let q = msg["browser"].as_str().unwrap_or("");
+            let r = {
+                let mut st = sh.st.lock().unwrap();
+                st.settle();
+                st.pick(q).map(|i| {
+                    let id = st.exts[i].id.clone();
+                    st.current = Some(id.clone());
+                    st.entry(&st.exts[i].info, &id)
+                })
+            };
+            match r {
+                Ok(b) => send(&mut ws, json!({"t":"ok","browser":b})).await,
+                Err(e) => send(&mut ws, json!({"t":"error","error":e,"code":"bad_args"})).await,
+            }
+        }
+        Some("shutdown") => {
+            // Fail every in-flight request (their CLIs get a `res`) and tell the extension to stop them, then
+            // close every extension connection (no message: extensions stay on and reconnect).
             {
                 let mut st = sh.st.lock().unwrap();
                 for (id, p) in st.pending.drain() {
                     p.out.send(err_res("proxy is shutting down")).ok();
                     p.ext.send(json!({"t":"cancel","id":id}).to_string()).ok();
                 }
-                bye(&mut st, reason);
+                // Dropping the senders (after the queued cancels) ends the connection loops.
+                st.exts.clear();
+                st.current = None;
             }
             sh.stop.notify_one();
             send(&mut ws, json!({"t":"ok"})).await
         }
-        Some("req") => {
-            sh.st.lock().unwrap().last = Instant::now();
-            let r = request(sh, &mut ws, msg["req"].clone()).await;
-            sh.st.lock().unwrap().last = Instant::now();
-            r
-        }
+        Some("req") => request(sh, &mut ws, msg["req"].clone()).await,
         _ => Ok(()),
     }
 }
 
-async fn request(sh: &Shared, ws: &mut Ws, req: Value) -> Result<()> {
-    probe_ext(sh, true).await;
+async fn request(sh: &Shared, ws: &mut Ws, mut req: Value) -> Result<()> {
+    // The extension never sees `browser`: the proxy resolves it.
+    let want = req
+        .as_object_mut()
+        .and_then(|o| o.remove("browser"))
+        .and_then(|b| b.as_str().map(String::from))
+        .filter(|b| !b.is_empty());
     let start = Instant::now();
     let mut told = false;
-    let ext_tx = loop {
-        let tx = sh.st.lock().unwrap().ext.as_ref().map(|e| (e.conn, e.tx.clone()));
-        if let Some(t) = tx {
-            break t;
+    let mut probed = None;
+    let mut waited = false;
+    let (owner, ext, hint) = loop {
+        enum Step {
+            Ready(u64, mpsc::UnboundedSender<String>, bool),
+            Ambiguous(String),
+            Wait { lost: bool, list: String },
         }
-        // A worker that died restarts by itself: wait for it (until `wake_wait` after it was lost, and at
-        // least `ext_wait`), and say so. A loss older than `wake_wait` is no longer a reason to wait.
-        let lost = sh
-            .st
-            .lock()
-            .unwrap()
-            .lost
-            .as_ref()
-            .is_some_and(|l| l.at.elapsed() < sh.wake_wait);
-        if lost && !told {
-            told = true;
-            let note = format!(
-                "browser extension stopped responding; waiting for it to restart (up to {} s) …\n",
-                sh.wake_wait.as_secs()
-            );
-            send(ws, json!({"t":"event","stderr":note})).await?;
+        let step = {
+            let mut st = sh.st.lock().unwrap();
+            st.settle();
+            let mut ambiguous = None;
+            let target = match &want {
+                None => st.current.clone().and_then(|c| st.exts.iter().position(|e| e.id == c)),
+                Some(q) => match st.find(q).as_slice() {
+                    [i] => Some(*i),
+                    [] => None,
+                    _ => {
+                        ambiguous = st.pick(q).err();
+                        None
+                    }
+                },
+            };
+            match target {
+                _ if ambiguous.is_some() => Step::Ambiguous(ambiguous.unwrap_or_default()),
+                Some(i) => Step::Ready(
+                    st.exts[i].conn,
+                    st.exts[i].tx.clone(),
+                    waited || probed == Some(st.exts[i].conn),
+                ),
+                None => Step::Wait {
+                    lost: match &want {
+                        None => !st.lost.is_empty(),
+                        Some(q) => st.lost_matches(q),
+                    },
+                    list: st.describe(),
+                },
+            }
+        };
+        match step {
+            Step::Ready(conn, tx, true) => {
+                let mut st = sh.st.lock().unwrap();
+                let i = st.exts.iter().position(|e| e.conn == conn);
+                let hint = match i {
+                    Some(i) if st.exts.len() > 1 && st.changed => Some(format!(
+                        "note: {} browsers connected, using {} ({}); see bvl browser list\n",
+                        st.exts.len(),
+                        st.exts[i].info["browser"].as_str().unwrap_or("unknown browser"),
+                        st.exts[i].id
+                    )),
+                    _ => None,
+                };
+                if st.exts.len() <= 1 || hint.is_some() {
+                    st.changed = false;
+                }
+                break (conn, tx, hint);
+            }
+            Step::Ambiguous(m) => return send(ws, err_code(&m, "bad_args")).await,
+            Step::Ready(conn, _, false) => {
+                // Probe it (a dead worker is dropped, which makes the next round wait for it), then look again.
+                probed = Some(conn);
+                probe_one(sh, conn, true).await;
+                continue;
+            }
+            Step::Wait { lost, list } => {
+                waited = true; // whatever connects meanwhile is fresh: no probe
+                               // A worker that died restarts by itself: wait for it (until `wake_wait` after it was lost, and
+                               // at least `ext_wait`), and say so. A loss older than `wake_wait` is no longer a reason to wait.
+                if lost && !told {
+                    told = true;
+                    let note = format!(
+                        "browser extension stopped responding; waiting for it to restart (up to {} s) …\n",
+                        sh.wake_wait.as_secs()
+                    );
+                    send(ws, json!({"t":"event","stderr":note})).await?;
+                }
+                if !lost && start.elapsed() >= sh.ext_wait {
+                    let msg = match (&want, list.is_empty()) {
+                        (Some(q), false) => format!(
+                            "no connected browser matches '{q}' (connected: {list}). Run `bvl browser list`, or ask the user to switch the extension on in that browser."
+                        ),
+                        _ => (if told { WORKER_DEAD } else { NOT_CONNECTED }).to_string(),
+                    };
+                    return send(ws, err_res(&msg)).await;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
         }
-        if !lost && start.elapsed() >= sh.ext_wait {
-            return send(ws, err_res(if told { WORKER_DEAD } else { NOT_CONNECTED })).await;
-        }
-        sleep(Duration::from_millis(50)).await;
     };
-    let (owner, ext) = ext_tx;
     let (out, mut inbox) = mpsc::unbounded_channel();
     let id = {
         let mut st = sh.st.lock().unwrap();
@@ -585,6 +851,9 @@ async fn request(sh: &Shared, ws: &mut Ws, req: Value) -> Result<()> {
     };
     // Every exit path (return, `?`, dropped future) removes the entry and cancels it in the extension.
     let _guard = Guard { sh, id };
+    if let Some(h) = hint {
+        send(ws, json!({"t":"event","stderr":h})).await?;
+    }
     if ext.send(json!({"t":"req","id":id,"req":req}).to_string()).is_err() {
         return send(ws, err_res("browser extension disconnected")).await;
     }
@@ -613,6 +882,7 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let mut st = self.sh.st.lock().unwrap();
         st.active -= 1;
+        st.busy_at = Instant::now();
         if let Some(p) = st.pending.remove(&self.id) {
             p.ext.send(json!({"t":"cancel","id":self.id}).to_string()).ok();
         }

@@ -4,10 +4,11 @@
 
 import {
   CONFIRM_CATEGORIES,
+  DEFAULT_IDLE_OFF_MINUTES,
+  IDLE_OFF_CHOICES,
   type ConfirmCategory,
   type ConnStatus,
   type Guardrails,
-  type OffReason,
   type PopupMessage,
   type Settings,
   type State,
@@ -25,11 +26,8 @@ const enabledEl = byId('enabled') as HTMLInputElement;
 const isWindow = new URLSearchParams(location.search).has('window');
 if (isWindow) document.body.classList.add('window');
 
-const OFF_TEXT: Record<OffReason, string> = {
-  idle: 'bvl was idle for a while, so the extension switched itself off.',
-  stopped: 'bvl was stopped, so the extension switched itself off.',
-  lost: 'The connection to bvl was lost, so the extension switched itself off.',
-};
+const offText = (minutes: number): string =>
+  `No bvl activity for ${minutes} minutes, so the extension switched itself off.`;
 
 const STATUS_TEXT: Record<ConnStatus, string> = {
   connected: 'Connected',
@@ -92,7 +90,13 @@ const CONFIRM_TITLE: Record<ConfirmCategory, string> = {
 
 async function render(): Promise<void> {
   const { state } = await chrome.storage.session.get<{ state?: State }>('state');
-  const settings = await chrome.storage.local.get<Partial<Settings>>(['secret', 'port', 'enabled']);
+  const settings = await chrome.storage.local.get<Partial<Settings>>([
+    'secret',
+    'port',
+    'enabled',
+    'idleOffMinutes',
+    'browserId',
+  ]);
   const stored = await chrome.storage.local.get<{ guardrails?: Partial<Guardrails> }>('guardrails');
   const policy: Guardrails = {
     maxOutput: 0,
@@ -116,6 +120,10 @@ async function render(): Promise<void> {
     status === 'waiting' && !state.conn.paired ? 'Not paired' : STATUS_TEXT[status];
   statusEl.className = `pill ${status}`;
   enabledEl.checked = settings.enabled === true;
+
+  const idleMinutes =
+    IDLE_OFF_CHOICES.find((m) => m === settings.idleOffMinutes) ?? DEFAULT_IDLE_OFF_MINUTES;
+  const browserId = settings.browserId ?? '';
 
   const parts: string[] = [];
 
@@ -177,6 +185,11 @@ async function render(): Promise<void> {
     </section>`);
     } else {
       parts.push(`<section class="card form" id="settings"><h2>Settings ${back}</h2>
+      <label class="field"><span>Switch off after this long without bvl use</span>
+        <select id="idle-off">${IDLE_OFF_CHOICES.map(
+          (m) => `<option value="${m}"${m === idleMinutes ? ' selected' : ''}>${m} min</option>`,
+        ).join('')}</select></label>
+      <p class="small muted" style="margin-bottom:8px">Browser id: <code id="browser-id">${esc(browserId)}</code> (as shown by <code>bvl browser list</code>)</p>
       <div class="row"><span class="grow">Port</span>
         <input id="port" type="number" min="1" max="65535" value="${managed ? (state.conn.port ?? 47823) : (settings.port ?? 47823)}"${managed ? ' disabled' : ''} />
         <button data-action="port"${managed ? ' disabled' : ''}>Save</button></div>
@@ -193,10 +206,17 @@ async function render(): Promise<void> {
   }
 
   if (status === 'off') {
-    const why = state.conn.offReason ? `${OFF_TEXT[state.conn.offReason]} ` : '';
+    const why = state.conn.offReason ? `${offText(idleMinutes)} ` : '';
     parts.push(`<section class="card off"><h2>Switched off</h2>
       <p class="small">${why}Agents cannot reach this browser while it is off.</p>
       <p class="small muted">Use the switch at the top right when you want an agent to use this browser.</p></section>`);
+  } else {
+    parts.push(
+      `<section class="card"><p class="small muted" id="idle-note">Switches off after ${idleMinutes} min without bvl use · browser id <code>${esc(browserId)}</code></p></section>`,
+    );
+  }
+  if (status === 'off') {
+    // (pairing help is not shown while off)
   } else if (managed) {
     if (status === 'auth-failed') {
       parts.push(`<section class="card alert"><h2>Pairing mismatch</h2>
@@ -355,6 +375,16 @@ for (const b of viewButtons) {
     setView(view === next ? 'main' : next);
   });
 }
+
+app.addEventListener('change', (ev) => {
+  const el = ev.target as HTMLElement;
+  if (el.id === 'idle-off') {
+    void send({
+      type: 'settings',
+      settings: { idleOffMinutes: Number((el as HTMLSelectElement).value) },
+    });
+  }
+});
 
 enabledEl.addEventListener('change', () => {
   void send({ type: 'settings', settings: { enabled: enabledEl.checked } });

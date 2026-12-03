@@ -41,6 +41,10 @@ describe('help generation', () => {
       }
       expect(r.stdout).toMatch(/^Browser commands /);
       expect(r.stdout).toContain('Global flags (any browser command):');
+      expect(r.stdout).toContain('--browser');
+      expect(r.stdout).toContain(
+        'Browser to use when several are connected (see bvl browser list); also $BVL_BROWSER',
+      );
       expect(r.stdout).toContain('--session <value>');
     }
   });

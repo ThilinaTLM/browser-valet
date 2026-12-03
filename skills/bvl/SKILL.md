@@ -17,7 +17,7 @@ bvl skills list               # task skills, e.g. `bvl skills get derive-client`
 ```
 
 If `bvl status` says `not connected`, the extension is probably switched off (it is off by default
-and switches itself off when bvl is idle or stopped): ask the user to click the Browser Valet icon
+and switches itself off after a while without bvl use): ask the user to click the Browser Valet icon
 and switch it on. If it isn't paired or was never installed, ask them to run `bvl setup`.
 
 **This is the user's real browser.** Don't submit, purchase, post, send, delete or change settings

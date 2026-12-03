@@ -37,10 +37,20 @@ const LOCAL: &[Local] = &[
     Local {
         name: "status",
         usage: "status [--json]",
-        summary: "show the proxy and extension connection",
-        details: "\"extension: <browser> …\" means ready. \"not connected\" usually means the extension is switched\n\
+        summary: "show the proxy and the connected browsers",
+        details: "\"extension: <browser> …\" means ready (the current browser; other browsers are listed below it). \"not connected\" usually means the extension is switched\n\
                   off: ask the user to click the Browser Valet icon and switch it on. Starts the proxy if needed and\n\
                   waits up to 2.5 s for the extension to connect.",
+    },
+    Local {
+        name: "browser",
+        usage: "browser [list] [--json] | browser switch <id|name-prefix> [--json]",
+        summary: "list the connected browsers, or choose the one commands use",
+        details: "list                  one line per connected browser: id, name, extension version, (current)\n\
+                  switch <id|prefix>    make that browser current (an id, or the start of its name: brave, google)\n\
+                  Several browsers (or profiles) can be switched on at once; commands go to the current one, the\n\
+                  first that connected. For one command or one agent use the global `--browser <id|prefix>` flag\n\
+                  (or BVL_BROWSER) instead of switching.",
     },
     Local {
         name: "doctor",
@@ -48,7 +58,7 @@ const LOCAL: &[Local] = &[
         summary: "diagnose config, extension folder, proxy, extension and a round trip",
         details: "Prints ✓/!/✗ per check with a fix for each failure; exits 1 if a check fails.\n\
                   --quick skips the round trip and starts no proxy. --fix applies safe repairs only (file\n\
-                  permissions, the managed folder, restarting an idle proxy); it never re-pairs.",
+                  permissions, the managed folder, restarting an out-of-date proxy); it never re-pairs.",
     },
     Local {
         name: "pair",
@@ -65,14 +75,15 @@ const LOCAL: &[Local] = &[
     Local {
         name: "stop",
         usage: "stop",
-        summary: "stop the background proxy (the extension switches itself off)",
-        details: "",
+        summary: "stop the background proxy",
+        details: "The extension stays switched on and reconnects when the next command starts a proxy.",
     },
     Local {
         name: "proxy",
-        usage: "proxy [--idle-timeout S] [--port N]",
+        usage: "proxy [--port N]",
         summary: "run the relay in the foreground (normally started on demand)",
-        details: "Exits after S seconds without requests (default 600, or BVL_IDLE_TIMEOUT; 0 = never).",
+        details: "Exits after 60 seconds with no connected browser, no open command and no request in flight\n\
+                  (BVL_EXIT_AFTER_MS changes the 60 s).",
     },
     Local {
         name: "version",
@@ -140,7 +151,7 @@ Start here (for AI agents): `bvl skills get core`
   bvl skills get core --full           the guide plus all references
   bvl skills list                      all bundled skills
 
-Usage: bvl <command> [args] [--json] [--session <name>] [--timeout <ms>]
+Usage: bvl <command> [args] [--json] [--session <name>] [--timeout <ms>] [--browser <id|name>]
        bvl help <command>, bvl <command> --help   details, flags and examples for one command
 
 Core loop:
