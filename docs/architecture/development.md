@@ -1,6 +1,22 @@
 # Development
 
-Build, embedding, CI and testing. Everyday commands are in the root [README](../../README.md#development).
+Build, embedding, CI and testing. User-facing install and setup are in the root [README](../../README.md).
+
+## Everyday commands
+
+```sh
+cd extension && pnpm install && pnpm build   # build first: the CLI embeds extension/dist
+cd cli && cargo test                         # relay + client integration tests
+cargo install --path cli                     # bvl with the extension and skills built in
+scripts/install-local.sh                     # or: build extension + release bvl, copy to ~/.local/bin
+cd extension && pnpm check                   # typecheck, eslint, prettier
+pnpm watch                                   # rebuild on change, then reload the extension
+```
+
+- The manifest `key` pins the extension ID to `fekhggniifjffgnkljlblgfcoolaonbm`, and the proxy only accepts that origin. Chrome rejects a second unpacked copy with the same ID, so for development remove the `bvl setup` copy and load `extension/dist` instead (or the other way round).
+- With `extension/dist` loaded, pair by hand: click the toolbar icon, copy the pairing command and run it (`bvl pair <code>`, then `bvl status`). A development build is not updated automatically; `bvl status` tells you when its version differs.
+- Releasing: `scripts/create-tag.sh X.Y.Z` on a clean, up-to-date `main` (see Design below).
+- The matching private key (`extension/key.pem`, gitignored) is only needed to pack a `.crx` or to keep the same ID on a first Web Store upload.
 
 ## Rules
 
